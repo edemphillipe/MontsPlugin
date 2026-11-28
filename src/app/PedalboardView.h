@@ -12,6 +12,7 @@
 #include "LookAndFeel.h"
 #include "Realistic.h"
 #include "Widgets.h"
+#include "MidiControl.h"
 
 #include "engine/Pedalboard.h"
 
@@ -86,6 +87,9 @@ private:
     {
     public:
         Footswitch() : juce::Button ("footswitch") { setClickingTogglesState (true); }
+        // right-click is the MIDI menu, not a stomp
+        void mouseDown (const juce::MouseEvent& e) override { if (! isMidiMenuClick (e)) juce::Button::mouseDown (e); }
+        void mouseUp (const juce::MouseEvent& e) override { if (! isMidiMenuClick (e)) juce::Button::mouseUp (e); }
         void paintButton (juce::Graphics& g, bool, bool down) override
         {
             real::drawFootswitch (g, getLocalBounds().toFloat().reduced (2.0f), down);
@@ -135,6 +139,7 @@ public:
     explicit PedalboardView (Pedalboard& board);
 
     void rebuild();                   // re-reads order and parameters from the board
+    void refreshPedals();             // re-reads only the knob values and on/off states
     void setCaptureName (const juce::String& n) { amp.setCaptureName (n); }
     std::function<void()> onChanged;  // something changed (for saving)
 

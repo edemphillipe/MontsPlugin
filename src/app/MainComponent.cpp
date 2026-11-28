@@ -281,6 +281,60 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     studioView.openInitialProject();
     showTab (settings.getBoolValue ("studioTab", false));
 
+    // ---------------- MIDI control
+    midiMap.fromVar (juce::JSON::parse (settings.getValue ("midi")));
+    auto knobTag = [this] (Knob& k, const char* key, const juce::String& label)
+    {
+        const auto target = juce::String ("ui:") + key;
+        tagMidi (k, target, midi::Kind::continuous, label);
+        midiKnobs[target] = &k;
+    };
+    const auto dot = juce::String::fromUTF8 (" · ");
+    knobTag (inputGain, "inputGain", "ENTRADA" + dot + "GANHO");
+    knobTag (gateThreshold, "gateThreshold", "NOISE GATE" + dot + "LIMIAR");
+    knobTag (aidaKnob1, "aida1", "CAPTURA" + dot + "PARAM 1");
+    knobTag (aidaKnob2, "aida2", "CAPTURA" + dot + "PARAM 2");
+    knobTag (ampGain, "ampGain", "AMP" + dot + "GAIN");
+    knobTag (ampVolume, "ampVolume", "AMP" + dot + "VOLUME");
+    knobTag (ampBass, "ampBass", "AMP" + dot + "BASS");
+    knobTag (ampMiddle, "ampMiddle", "AMP" + dot + "MIDDLE");
+    knobTag (ampTreble, "ampTreble", "AMP" + dot + "TREBLE");
+    knobTag (ampPresence, "ampPresence", "AMP" + dot + "PRESENCE");
+    knobTag (ampMaster, "ampMaster", "AMP" + dot + "MASTER");
+    knobTag (micPosition, "micPosition", "GABINETE" + dot + utf8 ("POSIÇÃO"));
+    knobTag (micDistance, "micDistance", "GABINETE" + dot + utf8 ("DISTÂNCIA"));
+    knobTag (bass, "eqBass", "EQUALIZADOR" + dot + "GRAVES");
+    knobTag (middle, "eqMiddle", "EQUALIZADOR" + dot + utf8 ("MÉDIOS"));
+    knobTag (treble, "eqTreble", "EQUALIZADOR" + dot + "AGUDOS");
+    knobTag (outputGain, "output", utf8 ("SAÍDA") + dot + "VOLUME");
+    auto ledTag = [this] (ModulePanel& p, const char* key, const juce::String& label)
+    {
+        const auto target = juce::String ("ui:") + key;
+        tagMidi (p.bypass, target, midi::Kind::toggle, label);
+        midiLeds[target] = &p;
+    };
+    ledTag (gatePanel, "gateOn", "NOISE GATE" + dot + "liga/desliga");
+    ledTag (capturePanel, "ampOn", "AMP" + dot + "liga/desliga");
+    ledTag (cabPanel, "cabOn", "GABINETE" + dot + "liga/desliga");
+
+    midiMouse.onLearn = [this] (const juce::String& t, midi::Kind k, const juce::String& l) { startMidiLearn (t, k, l); };
+    midiMouse.onForget = [this] (const juce::String& t) { midiMap.remove (t.toStdString()); saveMidi(); };
+    midiMouse.describe = [this] (const juce::String& t) { return describeMidi (t); };
+    addMouseListener (&midiMouse, true);
+
+    midiButton.setTooltip (utf8 ("Controlador MIDI: entradas, comandos e controles mapeados (botão direito num knob ou pedal para mapear)"));
+    midiButton.onClick = [this] { showMidiPanel(); };
+    addAndMakeVisible (midiButton);
+    midiBanner.setJustificationType (juce::Justification::centred);
+    midiBanner.setFont (juce::FontOptions (15.0f, juce::Font::bold));
+    midiBanner.setColour (juce::Label::backgroundColourId, colours::accent);
+    midiBanner.setColour (juce::Label::textColourId, juce::Colours::black);
+    addChildComponent (midiBanner);
+
+    deviceManager.addMidiInputDeviceCallback ({}, this);
+    enableMidiInputs();
+    midiDevices = juce::MidiDeviceListConnection::make ([this] { enableMidiInputs(); if (midiPanel != nullptr) midiPanel->rebuild(); });
+
     setSize (1400, 990);
     startTimerHz (30);
 }
@@ -288,6 +342,8 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
 MainComponent::~MainComponent()
 {
     saveState();
+    removeMouseListener (&midiMouse);
+    deviceManager.removeMidiInputDeviceCallback ({}, this);
     deviceManager.removeChangeListener (this);
     deviceManager.removeAudioCallback (this);
     deviceManager.closeAudioDevice();
@@ -339,6 +395,43 @@ void MainComponent::audioDeviceIOCallbackWithContext (const float* const* inputs
 // ======================================================================= ui
 void MainComponent::timerCallback()
 {
+    {
+        // MIDI: activity light, learn banner, saving what the controller changed
+        const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const bool lit = now - midiLastMessage < 0.12;
+        midiButton.setColour (juce::TextButton::buttonColourId, lit ? colours::accent : findColour (juce::TextButton::buttonColourId));
+        midiButton.setColour (juce::TextButton::textColourOffId, lit ? juce::Colours::black : findColour (juce::TextButton::textColourOffId));
+        if (midiMap.isLearning())
+        {
+            midiBanner.setText (utf8 ("Aprender MIDI: mexa no controle do seu controlador para \"") + juce::String::fromUTF8 (midiMap.learningLabel().c_str())
+                                + utf8 ("\"   (Esc cancela)"), juce::dontSendNotification);
+            midiBanner.setVisible (true);
+        }
+        else if (midiBanner.isVisible() && now > midiBannerUntil)
+            midiBanner.setVisible (false);
+        if (midiSaveCountdown > 0 && --midiSaveCountdown == 0)
+            saveState();
+
+        // Development aid: with GSP_FAKE_MIDI=<file> set, lines like "cc 1 20 127",
+        // "note 1 60 100" or "pc 1 3" written to that file are played as MIDI input
+        // (lets the MIDI features be checked on a machine without a controller).
+        static const juce::File fake (juce::SystemStats::getEnvironmentVariable ("GSP_FAKE_MIDI", {}));
+        if (fake != juce::File() && fake.existsAsFile())
+        {
+            juce::StringArray lines;
+            fake.readLines (lines);
+            fake.deleteFile();
+            for (const auto& l : lines)
+            {
+                const auto t = juce::StringArray::fromTokens (l, " ", "");
+                if (t.size() < 3) continue;
+                const int ch = t[1].getIntValue(), a = t[2].getIntValue(), b = t[3].getIntValue();
+                if (t[0] == "cc") onMidi (juce::MidiMessage::controllerEvent (ch, a, b));
+                else if (t[0] == "note") onMidi (b > 0 ? juce::MidiMessage::noteOn (ch, a, (juce::uint8) b) : juce::MidiMessage::noteOff (ch, a));
+                else if (t[0] == "pc") onMidi (juce::MidiMessage::programChange (ch, a));
+            }
+        }
+    }
     // TAP button blinks on the beat
     const double beat = 60.0 / chain.getPedalboard().tempo().bpm.load();
     const bool lit = std::fmod (juce::Time::getMillisecondCounterHiRes() * 0.001, beat) < 0.08;
@@ -387,6 +480,12 @@ void MainComponent::setBpm (double bpm)
 
 bool MainComponent::keyPressed (const juce::KeyPress& key)
 {
+    if (key == juce::KeyPress::escapeKey && midiMap.isLearning())
+    {
+        midiMap.cancelLearning();
+        showMidiBanner ("Aprender MIDI cancelado.", 1.5);
+        return true;
+    }
     if (key.getTextCharacter() == 't' || key.getTextCharacter() == 'T')
     {
         tap();
@@ -452,6 +551,8 @@ void MainComponent::resized()
     bpmLabel.setBounds (header.removeFromRight (84).reduced (0, 7));
     tapButton.setBounds (header.removeFromRight (56).reduced (0, 7));
     header.removeFromRight (10);
+    midiButton.setBounds (header.removeFromRight (56).reduced (0, 7));
+    header.removeFromRight (8);
     tuner.setBounds (header.removeFromRight (juce::jmin (240, header.getWidth())).reduced (0, 4));
 
     r.removeFromTop (10);
@@ -551,6 +652,7 @@ void MainComponent::resized()
     }
     r.removeFromTop (4);
     studioView.setBounds (r);
+    midiBanner.setBounds (getWidth() / 2 - 420, 6, 840, 34);
     pedalboardView.setBounds (r.removeFromTop (juce::jmax (370, r.getHeight() - 200)));
     r.removeFromTop (10);
     browser.setBounds (r);
@@ -983,4 +1085,179 @@ juce::String MainComponent::audioProblem() const
         return utf8 ("A interface não tem nenhuma entrada ativa. Ative a entrada da guitarra em Configurar áudio.");
     return {};
 }
+// ======================================================================= MIDI
+void MainComponent::handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage& m)
+{
+    // MIDI thread: everything happens on the message thread, like a mouse click
+    if (m.isActiveSense() || m.isMidiClock() || m.isSysEx())
+        return;
+    juce::Component::SafePointer<MainComponent> safe (this);
+    juce::MessageManager::callAsync ([safe, m] { if (safe != nullptr) safe->onMidi (m); });
+}
+
+void MainComponent::onMidi (const juce::MidiMessage& m)
+{
+    const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    midiLastMessage = now;
+    bool learned = false;
+    const auto label = midiMap.learningLabel();
+    const auto actions = midiMap.handle (m, now, &learned);
+    if (learned)
+    {
+        const auto& b = midiMap.getBindings().back();
+        showMidiBanner (utf8 ("MIDI: \"") + juce::String::fromUTF8 (label.c_str()) + utf8 ("\" = ") + b.sourceText(), 2.5);
+        saveMidi();
+        return;
+    }
+    for (const auto& a : actions)
+        applyMidi (a);
+}
+
+void MainComponent::applyMidi (const midi::Action& a)
+{
+    using T = midi::Action::Type;
+    if (a.type == T::program)
+    {
+        loadPresetAt ((int) a.value);
+        return;
+    }
+    const juce::String target (a.target);
+    auto onOff = [&] (bool current) { return a.type == T::toggle ? ! current : a.value >= 0.5f; };
+
+    if (target.startsWith ("fx:"))
+    {
+        const auto parts = juce::StringArray::fromTokens (target, ":", "");
+        if (parts.size() != 3)
+            return;
+        auto& board = chain.getPedalboard();
+        const int idx = board.indexOfType (parts[1].toStdString());
+        if (idx < 0)
+            return;
+        auto& e = board.pedal (idx);
+        if (parts[2] == "on")
+        {
+            if (! e.onBoard.load())
+                return; // a pedal taken off the board stays off
+            e.enabled = onOff (e.enabled.load());
+        }
+        else
+        {
+            const int i = e.indexOf (parts[2].toStdString());
+            if (i < 0 || a.type != T::set)
+                return;
+            const auto& p = e.getParams()[(size_t) i];
+            e.setFromUser (i, midi::valueFromNormalised (p.min, p.max, a.value, p.logarithmic, (int) p.choices.size()));
+        }
+        pedalboardView.refreshPedals();
+        midiSaveCountdown = 30; // save about a second after the last change
+        return;
+    }
+    if (auto k = midiKnobs.find (target); k != midiKnobs.end())
+    {
+        auto& sl = k->second->slider;
+        sl.setValue (sl.proportionOfLengthToValue (a.value), juce::sendNotificationSync);
+        midiSaveCountdown = 30;
+        return;
+    }
+    if (auto l = midiLeds.find (target); l != midiLeds.end())
+    {
+        auto& panel = *l->second;
+        const bool on = onOff (panel.bypass.getToggleState());
+        panel.bypass.setToggleState (on, juce::dontSendNotification);
+        if (panel.onBypassChanged)
+            panel.onBypassChanged (on);
+        panel.repaint();
+        midiSaveCountdown = 30;
+        return;
+    }
+    if (target == "cmd:tap") tap();
+    else if (target == "cmd:tuner") tuner.setActive (! tuner.isActive());
+    else if (target == "cmd:play") studioView.togglePlay();
+    else if (target == "cmd:record") studioView.startRecording();
+    else if (target == "cmd:presetNext" || target == "cmd:presetPrev")
+    {
+        const int n = presetSelect.getNumItems();
+        if (n == 0)
+            return;
+        const int cur = presetSelect.getSelectedItemIndex();
+        const int step = target == "cmd:presetNext" ? 1 : -1;
+        loadPresetAt (cur < 0 ? (step > 0 ? 0 : n - 1) : (cur + step + n) % n);
+    }
+}
+
+void MainComponent::loadPresetAt (int index)
+{
+    if (index < 0 || index >= presetSelect.getNumItems())
+    {
+        showMidiBanner (utf8 ("MIDI: não existe a pedaleira ") + juce::String (index + 1) + utf8 (" (há ") + juce::String (presetSelect.getNumItems()) + " salvas).", 2.0);
+        return;
+    }
+    presetSelect.setSelectedItemIndex (index, juce::sendNotificationSync);
+    showMidiBanner (utf8 ("Pedaleira: ") + presetSelect.getText(), 1.5);
+}
+
+void MainComponent::startMidiLearn (const juce::String& target, midi::Kind kind, const juce::String& label)
+{
+    midiMap.startLearning (target.toStdString(), kind, label.toStdString());
+    midiBanner.toFront (false);
+    grabKeyboardFocus(); // Esc cancels
+}
+
+void MainComponent::showMidiBanner (const juce::String& text, double seconds)
+{
+    midiBanner.setText (text, juce::dontSendNotification);
+    midiBanner.setVisible (true);
+    midiBanner.toFront (false);
+    midiBannerUntil = juce::Time::getMillisecondCounterHiRes() * 0.001 + seconds;
+}
+
+juce::String MainComponent::describeMidi (const juce::String& target) const
+{
+    if (const auto* b = midiMap.bindingFor (target.toStdString()))
+        return b->sourceText();
+    return {};
+}
+
+void MainComponent::saveMidi()
+{
+    settings.setValue ("midi", juce::JSON::toString (midiMap.toVar(), true));
+    settings.saveIfNeeded();
+    if (midiPanel != nullptr)
+        midiPanel->rebuild();
+}
+
+void MainComponent::enableMidiInputs()
+{
+    const auto off = juce::StringArray::fromLines (settings.getValue ("midiOff"));
+    for (const auto& d : juce::MidiInput::getAvailableDevices())
+        deviceManager.setMidiInputDeviceEnabled (d.identifier, ! off.contains (d.name));
+}
+
+void MainComponent::showMidiPanel()
+{
+    auto panel = std::make_unique<MidiPanel> (midiMap, presets.names());
+    panel->listInputs = [this]
+    {
+        std::vector<std::pair<juce::String, bool>> list;
+        for (const auto& d : juce::MidiInput::getAvailableDevices())
+            list.emplace_back (d.name, deviceManager.isMidiInputDeviceEnabled (d.identifier));
+        return list;
+    };
+    panel->setInputEnabled = [this] (const juce::String& name, bool on)
+    {
+        auto off = juce::StringArray::fromLines (settings.getValue ("midiOff"));
+        off.removeEmptyStrings();
+        off.removeString (name);
+        if (! on)
+            off.add (name);
+        settings.setValue ("midiOff", off.joinIntoString ("\n"));
+        enableMidiInputs();
+    };
+    panel->onLearn = [this] (const juce::String& t, midi::Kind k, const juce::String& l) { startMidiLearn (t, k, l); };
+    panel->onChanged = [this] { saveMidi(); };
+    panel->rebuild();
+    midiPanel = panel.get();
+    juce::CallOutBox::launchAsynchronously (std::move (panel), midiButton.getScreenBounds(), nullptr);
+}
+
 } // namespace gsp::ui

@@ -247,6 +247,7 @@ void runEffectTests(); // EffectTests.cpp
 void runAmpTests();    // AmpTests.cpp
 void runStudioTests(); // StudioTests.cpp
 void runRecordingTests(); // RecordingTests.cpp
+void runMidiTests();      // MidiTests.cpp
 
 int main()
 {
@@ -261,6 +262,7 @@ int main()
     runAmpTests();
     runStudioTests();
     runRecordingTests();
+    runMidiTests();
 
     std::printf ("\n%d checks, %d failures, %d skipped\n", checks, failures, skipped);
     return failures == 0 ? 0 : 1;

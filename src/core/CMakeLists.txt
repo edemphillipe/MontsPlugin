@@ -31,7 +31,8 @@ target_sources(gsp_core INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/tuner/PitchDetector.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/presets/PresetStore.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/studio/StudioEngine.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/studio/Project.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/studio/Project.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/midi/MidiMap.cpp)
 target_include_directories(gsp_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(gsp_core INTERFACE
     gsp_capture_nam

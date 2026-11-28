@@ -82,8 +82,14 @@ PedalEditor::PedalEditor (fx::Effect& effect, const PedalStyle& st, std::functio
             c.slider->onValueChange = [this, i, s = c.slider.get(), onChange] { fx.setFromUser (i, (float) s->getValue()); refreshControls(); onChange(); };
             addAndMakeVisible (*c.slider);
         }
+        const auto label = style.title + juce::String::fromUTF8 (" · ") + utf8 (p.name.c_str());
+        const auto target = juce::String ("fx:") + fx.getTypeId() + ":" + p.id;
+        if (c.box != nullptr) tagMidi (*c.box, target, midi::Kind::continuous, label);
+        if (c.slider != nullptr) tagMidi (*c.slider, target, midi::Kind::continuous, label);
         controls.push_back (std::move (c));
     }
+    if (auto* l = MidiLearnMouse::get())
+        addMouseListener (l, true);
     int boxes = 0, knobCount = 0;
     for (auto& c : controls) (c.box ? boxes : knobCount)++;
     const int cols = juce::jmin (5, juce::jmax (3, knobCount));
@@ -104,6 +110,8 @@ void PedalEditor::refreshControls()
 
 PedalEditor::~PedalEditor()
 {
+    if (auto* l = MidiLearnMouse::get())
+        removeMouseListener (l);
     for (auto& c : controls)
         if (c.slider) c.slider->setLookAndFeel (nullptr);
 }
@@ -167,12 +175,15 @@ PedalComponent::PedalComponent (fx::Effect& effect, int index)
         k.slider->setLookAndFeel (&knobLook);
         k.slider->onValueChange = [this, i, s = k.slider.get()] { fx.setFromUser (i, (float) s->getValue()); refreshFromEffect(); };
         k.slider->onDragEnd = [this] { if (onChanged) onChanged(); };
+        tagMidi (*k.slider, juce::String ("fx:") + fx.getTypeId() + ":" + p.id, midi::Kind::continuous,
+                 style.title + juce::String::fromUTF8 (" · ") + utf8 (p.name.c_str()));
         addAndMakeVisible (*k.slider);
         knobs.push_back (std::move (k));
     }
 
     footswitch.setToggleState (fx.enabled.load(), juce::dontSendNotification);
-    footswitch.setTooltip ("Liga / desliga");
+    footswitch.setTooltip (utf8 ("Liga / desliga (botão direito: MIDI)"));
+    tagMidi (*this, juce::String ("fx:") + fx.getTypeId() + ":on", midi::Kind::toggle, style.title + juce::String::fromUTF8 (" · liga/desliga"));
     footswitch.onClick = [this] { fx.enabled = footswitch.getToggleState(); repaint(); if (onChanged) onChanged(); };
     addAndMakeVisible (footswitch);
 }
@@ -296,6 +307,8 @@ void PedalComponent::openEditor()
 void PedalComponent::mouseDown (const juce::MouseEvent&) { dragging = false; }
 void PedalComponent::mouseDrag (const juce::MouseEvent& e)
 {
+    if (isMidiMenuClick (e))
+        return;
     if (! dragging && e.getDistanceFromDragStart() > 6)
     {
         dragging = true;
@@ -306,6 +319,8 @@ void PedalComponent::mouseDrag (const juce::MouseEvent& e)
 }
 void PedalComponent::mouseUp (const juce::MouseEvent& e)
 {
+    if (isMidiMenuClick (e))
+        return; // the MIDI menu
     if (dragging)
     {
         dragging = false;
@@ -397,6 +412,12 @@ PedalboardView::PedalboardView (Pedalboard& b) : board (b)
     amp.onDragMove = [this] (AmpTile& c, const juce::MouseEvent& e) { dragMoved (c, e); };
     amp.onDragEnd = [this] (AmpTile& c, const juce::MouseEvent& e) { dragEnded (Pedalboard::ampSlot, c, e); };
     strip.addAndMakeVisible (amp);
+}
+
+void PedalboardView::refreshPedals()
+{
+    for (auto& p : pedals)
+        p->refreshFromEffect();
 }
 
 void PedalboardView::rebuild()
