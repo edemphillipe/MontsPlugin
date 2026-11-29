@@ -6,6 +6,7 @@
 #include "TunerDisplay.h"
 #include "LookAndFeel.h"
 #include "Widgets.h"
+#include "MidiControl.h"
 
 #include "engine/SignalChain.h"
 #include "presets/PresetStore.h"
@@ -19,6 +20,7 @@ namespace gsp::ui
 class MainComponent final : public juce::Component,
                             private juce::AudioIODeviceCallback,
                             private juce::ChangeListener,
+                            private juce::MidiInputCallback,
                             private juce::Timer
 {
 public:
@@ -31,6 +33,17 @@ public:
 
 private:
     void tap();
+    // MIDI control
+    void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage&) override;
+    void onMidi (const juce::MidiMessage&);
+    void applyMidi (const midi::Action&);
+    void startMidiLearn (const juce::String& target, midi::Kind, const juce::String& label);
+    void enableMidiInputs();
+    void saveMidi();
+    void showMidiPanel();
+    void showMidiBanner (const juce::String& text, double seconds);
+    void loadPresetAt (int index);
+    juce::String describeMidi (const juce::String& target) const;
     void setBpm (double bpm);
     // audio
     void audioDeviceIOCallbackWithContext (const float* const* inputs, int numInputs,
@@ -152,6 +165,17 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
     juce::File currentCaptureFile, currentIrFile;
     bool restoring = false;
+
+    midi::MidiMap midiMap;
+    MidiLearnMouse midiMouse;
+    juce::TextButton midiButton { "MIDI" };
+    juce::Label midiBanner;
+    double midiBannerUntil = 0.0, midiLastMessage = -10.0;
+    int midiSaveCountdown = 0;
+    juce::MidiDeviceListConnection midiDevices;
+    juce::Component::SafePointer<MidiPanel> midiPanel;
+    std::map<juce::String, Knob*> midiKnobs;
+    std::map<juce::String, ModulePanel*> midiLeds;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };

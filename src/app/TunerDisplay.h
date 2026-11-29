@@ -37,9 +37,17 @@ public:
     bool isActive() const noexcept { return active; }
     std::function<void (bool)> onActiveChanged;
 
-    void mouseUp (const juce::MouseEvent&) override
+    void mouseUp (const juce::MouseEvent& e) override
     {
-        active = ! active;
+        if (! e.mods.isPopupMenu())
+            setActive (! active);
+    }
+
+    void setActive (bool on)
+    {
+        if (on == active)
+            return;
+        active = on;
         note.clear();
         hold = 0;
         if (onActiveChanged)

@@ -40,3 +40,12 @@ Para atualizar, arraste a versão nova para Aplicativos e escolha **Substituir**
 5. Em **Gabinete IR**, carregue um IR (.wav) se a captura for só do amplificador (sem gabinete).
 
 Dica: capturas de amplificador "full rig" já incluem o gabinete; nesse caso desligue o IR (LED verde do painel).
+
+## Controlador MIDI
+
+1. Conecte o controlador (USB ou interface MIDI) antes de abrir o app. Ele é reconhecido sozinho; o botão **MIDI** pisca quando chega uma mensagem.
+2. Para mapear um knob, um pedal (liga/desliga) ou o LED de um módulo (gate, amp, gabinete): clique nele com o **botão direito** → **Aprender MIDI...** e mexa no knob, pedal de expressão ou footswitch do controlador.
+3. Na janela **MIDI** você escolhe as entradas e o canal, mapeia comandos (TAP, afinador, próxima/anterior pedaleira, tocar/parar e gravar) e vê ou remove os mapeamentos.
+4. **Program Change** troca de pedaleira: PC 1 = 1ª pedaleira salva em ordem alfabética, PC 2 = 2ª... Dica: dê nomes como "01 Base", "02 Solo".
+5. Footswitches momentâneos (mandam 127 ao pisar e 0 ao soltar) e de trava (mandam 127 numa pisada e 0 na outra) funcionam: o app descobre o tipo quando você aprende.
+

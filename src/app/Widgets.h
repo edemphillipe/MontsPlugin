@@ -97,6 +97,9 @@ public:
         setClickingTogglesState (true);
         setToggleState (true, juce::dontSendNotification);
     }
+    // right-click is the MIDI menu, not a click
+    void mouseDown (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Button::mouseDown (e); }
+    void mouseUp (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Button::mouseUp (e); }
 
     void paintButton (juce::Graphics& g, bool over, bool) override
     {
