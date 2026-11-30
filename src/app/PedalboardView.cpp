@@ -41,7 +41,6 @@ PedalStyle styleFor (const std::string& t)
     else if (t == "phaser")     set ("PHASE 8", "PHASER", 0xffe07a2e, 0xff1b1c21, { "rate", "depth", "feedback" }, "black");
     else if (t == "tremolo")    set ("PULSO", "TREMOLO", 0xff3a7d44, 0xffffffff, { "rate", "depth", "shape" }, "cream");
     else if (t == "delay")      set ("ECHOES", "DELAY", 0xff2b3440, 0xffe8e6e1, { "time", "feedback", "mix" }, "silver");
-    else if (t == "dualdelay")  set ("GEMINI", "DUAL DELAY", 0xff4a3866, 0xffefe6ff, { "timeL", "feedbackL", "timeR", "feedbackR" }, "black", 250);
     else if (t == "reverb")     set ("NIMBUS", "REVERB", 0xff1f4470, 0xffe8f0ff, { "decay", "mix", "tone" }, "silver");
     else                        set ("PEDAL", "", 0xff444444, 0xffffffff, {}, "black");
     return s;
@@ -208,11 +207,13 @@ juce::String PedalComponent::modeText() const
     const int mode = fx.indexOf ("mode");
     if (mode >= 0)
         extra = utf8 (fx.getParams()[(size_t) mode].choices[(size_t) fx.choice (mode)].c_str()).toUpperCase();
-    if (fx.getTypeId() == "dualdelay")
+    // the delay in Dual mode shows how its two delays are wired
+    if (fx.getTypeId() == "delay" && mode >= 0 && fx.getParams()[(size_t) mode].choices[(size_t) fx.choice (mode)] == "Dual")
     {
-        const auto& names = fx.getParams()[(size_t) fx.indexOf ("voiceL")].choices;
-        extra = "L " + utf8 (names[(size_t) fx.choice (fx.indexOf ("voiceL"))].c_str()).toUpperCase()
-              + " / R " + utf8 (names[(size_t) fx.choice (fx.indexOf ("voiceR"))].c_str()).toUpperCase();
+        const int stereo = fx.indexOf ("stereo"), config = fx.indexOf ("config");
+        extra << utf8 (" · ") << (fx.choice (stereo) == 1 ? "PING-PONG" : "L / R");
+        if (fx.choice (config) == 1)
+            extra << utf8 (" · SÉRIE");
     }
     const int link = fx.indexOf ("link");
     if (link >= 0 && fx.choice (link) == 1)

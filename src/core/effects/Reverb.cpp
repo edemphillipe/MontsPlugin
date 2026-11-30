@@ -1,5 +1,8 @@
 #include "effects/Reverb.h"
 
+
+
+
 namespace gsp::fx
 {
 namespace
@@ -7,6 +10,15 @@ namespace
 // Mutually prime line lengths in ms (spread 30..90 ms at size 1).
 constexpr float lineMs[8] = { 29.7f, 37.1f, 41.1f, 43.7f, 53.3f, 61.7f, 71.3f, 83.9f };
 constexpr float diffMs[4] = { 4.7f, 3.6f, 12.7f, 9.3f };
+// long diffusers for the Cloud family (ms, left; the right side is 9 % longer)
+constexpr float cloudMs[4] = { 19.3f, 27.1f, 37.9f, 51.7f };
+// allpass inside each tank line (ms at size 1)
+constexpr float tankApMs[8] = { 7.3f, 9.1f, 11.3f, 5.9f, 13.7f, 8.3f, 10.1f, 6.7f };
+constexpr float maxSize = 2.8f;
+// wet level per voicing (measured with a noise burst: the tails sit a few dB under the dry
+// guitar at MIX 1, Cloud the fullest)
+constexpr float hallGain = 2.25f, plateGain = 2.15f, roomGain = 1.4f, springGain = 1.3f,
+                ambientGain = 2.4f, cloudGain = 2.7f, shimmerGain = 2.2f;
 }
 
 const std::vector<std::string>& Reverb::modeNames()
@@ -23,7 +35,7 @@ Reverb::Reverb() : Effect ("reverb", "Reverb", Placement::PostAmp)
     pTone     = addParam ({ "tone", "TONE", 0.0f, 1.0f, 0.5f, "" });
     pMix      = addParam ({ "mix", "MIX", 0.0f, 1.0f, 0.3f, "" });
     pMod      = addParam ({ "mod", "MOD", 0.0f, 1.0f, 0.4f, "" });
-    pParam    = addParam ({ "param", "SHIMMER", 0.0f, 1.0f, 0.4f, "" }); // shimmer amount / spring drip / cloud density
+    pParam    = addParam ({ "param", "TEXTURA", 0.0f, 1.0f, 0.5f, "" }); // shimmer amount / spring drip / cloud density
     pHiDamp   = addParam ({ "hidamp", "HI DAMP", 0.0f, 1.0f, 0.5f, "" });   // how fast the highs die out
     pLowDamp  = addParam ({ "lowdamp", "LOW DAMP", 0.0f, 1.0f, 0.4f, "" }); // how fast the lows die out
 }
@@ -49,7 +61,16 @@ float Reverb::OctaveUp::process (float x) noexcept
 void Reverb::prepareEffect (double sampleRate, int)
 {
     const float scale = (float) sampleRate / 1000.0f;
-    preDelay.prepare ((int) (0.3 * sampleRate));
+    preDelayL.prepare ((int) (0.3 * sampleRate));
+    preDelayR.prepare ((int) (0.3 * sampleRate));
+    for (int i = 0; i < numCloudDiffusers; ++i)
+    {
+        const int cap = (int) (cloudMs[i] * 1.09f * 1.25f * scale) + 64;
+        cloudL[i].line.prepare (cap);
+        cloudR[i].line.prepare (cap);
+        cloudLfo[i].setRate (sampleRate, 0.13 + 0.05 * i);
+        cloudLfo[i].phase = 0.23 * i;
+    }
     for (int i = 0; i < numDiffusers; ++i)
     {
         diffL[i].line.prepare ((int) (diffMs[i] * 2.0f * scale) + 8);
@@ -60,7 +81,8 @@ void Reverb::prepareEffect (double sampleRate, int)
     for (int i = 0; i < numLines; ++i)
     {
         baseLen[i] = lineMs[i] * scale;
-        lines[i].prepare ((int) (baseLen[i] * 3.0f) + 64);
+        lines[i].prepare ((int) (baseLen[i] * maxSize) + 256);
+        tankAp[i].line.prepare ((int) (tankApMs[i] * 2.0f * scale) + 64);
         lineLfo[i].setRate (sampleRate, 0.1 + 0.07 * i);
         lineLfo[i].phase = i / (double) numLines;
     }
@@ -73,7 +95,11 @@ void Reverb::prepareEffect (double sampleRate, int)
 
 void Reverb::resetEffect()
 {
-    preDelay.clear();
+    preDelayL.clear();
+    preDelayR.clear();
+    for (auto& a : cloudL) a.line.clear();
+    for (auto& a : cloudR) a.line.clear();
+    for (auto& a : tankAp) a.line.clear();
     for (auto& a : diffL) a.line.clear();
     for (auto& a : diffR) a.line.clear();
     for (auto& a : spring) a.line.clear();
@@ -87,15 +113,24 @@ void Reverb::resetEffect()
 void Reverb::configure (int mode) noexcept
 {
     earlyGain = 0.0f;
+    cloudDiffusion = 0.0f;
     switch (mode)
     {
-        case Hall:    sizeScale = 1.6f; diffusion = 0.70f; modDepth = 10.0f; highDamp = 7000.0f; lowDampHz = 50.0f; decayScale = 1.0f; break;
-        case Plate:   sizeScale = 0.9f; diffusion = 0.78f; modDepth = 4.0f;  highDamp = 11000.0f; lowDampHz = 120.0f; decayScale = 1.0f; break;
-        case Room:    sizeScale = 0.5f; diffusion = 0.60f; modDepth = 2.0f;  highDamp = 6000.0f; lowDampHz = 80.0f; decayScale = 0.5f; earlyGain = 0.4f; break;
-        case Spring:  sizeScale = 0.45f; diffusion = 0.50f; modDepth = 1.0f; highDamp = 4500.0f; lowDampHz = 200.0f; decayScale = 0.8f; break;
-        case Ambient: sizeScale = 2.2f; diffusion = 0.75f; modDepth = 14.0f; highDamp = 4500.0f; lowDampHz = 80.0f; decayScale = 1.3f; break;
-        case Cloud:   sizeScale = 2.8f; diffusion = 0.85f; modDepth = 22.0f; highDamp = 5500.0f; lowDampHz = 70.0f; decayScale = 1.6f; break;
-        case Shimmer: sizeScale = 2.4f; diffusion = 0.80f; modDepth = 12.0f; highDamp = 8000.0f; lowDampHz = 150.0f; decayScale = 1.3f; break;
+        case Hall:    sizeScale = 1.6f; diffusion = 0.70f; modDepth = 10.0f; highDamp = 7000.0f; lowDampHz = 50.0f; decayScale = 1.0f;
+                      tankDiffusion = 0.35f; wetGain = hallGain; break;
+        case Plate:   sizeScale = 0.9f; diffusion = 0.78f; modDepth = 4.0f;  highDamp = 11000.0f; lowDampHz = 120.0f; decayScale = 1.0f;
+                      tankDiffusion = 0.5f; wetGain = plateGain; break;
+        case Room:    sizeScale = 0.5f; diffusion = 0.60f; modDepth = 2.0f;  highDamp = 6000.0f; lowDampHz = 80.0f; decayScale = 0.5f; earlyGain = 0.4f;
+                      tankDiffusion = 0.3f; wetGain = roomGain; break;
+        case Spring:  sizeScale = 0.45f; diffusion = 0.50f; modDepth = 1.0f; highDamp = 4500.0f; lowDampHz = 200.0f; decayScale = 0.8f;
+                      tankDiffusion = 0.0f; wetGain = springGain; break;
+        case Ambient: sizeScale = 2.2f; diffusion = 0.75f; modDepth = 14.0f; highDamp = 5000.0f; lowDampHz = 80.0f; decayScale = 1.2f;
+                      tankDiffusion = 0.55f; cloudDiffusion = 0.55f; wetGain = ambientGain; break;
+        // Cloud: huge, slow-building, very dense and gently chorused wash
+        case Cloud:   sizeScale = 2.8f; diffusion = 0.80f; modDepth = 26.0f; highDamp = 6500.0f; lowDampHz = 60.0f; decayScale = 1.4f;
+                      tankDiffusion = 0.62f; cloudDiffusion = 0.7f; wetGain = cloudGain; break;
+        case Shimmer: sizeScale = 2.4f; diffusion = 0.80f; modDepth = 12.0f; highDamp = 8000.0f; lowDampHz = 150.0f; decayScale = 1.3f;
+                      tankDiffusion = 0.55f; cloudDiffusion = 0.5f; wetGain = shimmerGain; break;
         default: break;
     }
 
@@ -106,6 +141,16 @@ void Reverb::configure (int mode) noexcept
         diffR[i].delay = diffMs[i] * scale * std::min (sizeScale, 1.5f) * 1.07f;
         diffL[i].g = diffR[i].g = diffusion;
     }
+    for (int i = 0; i < numCloudDiffusers; ++i)
+    {
+        cloudL[i].delay = cloudMs[i] * scale;
+        cloudR[i].delay = cloudMs[i] * scale * 1.09f;
+    }
+    for (int i = 0; i < numLines; ++i)
+    {
+        tankAp[i].delay = tankApMs[i] * scale * std::min (sizeScale, 2.0f);
+        tankAp[i].g = tankDiffusion;
+    }
     for (int i = 0; i < numSpringAllpasses; ++i)
     {
         spring[i].delay = 1.0f + (float) (i % 3);
@@ -113,7 +158,7 @@ void Reverb::configure (int mode) noexcept
     }
     for (int i = 0; i < numLines; ++i)
     {
-        lineLen[i] = std::min (baseLen[i] * sizeScale, (float) lines[i].capacity() - modDepth * 2.0f - 8.0f);
+        lineLen[i] = std::min (baseLen[i] * sizeScale, (float) lines[i].capacity() - modDepth * 4.0f - 8.0f);
     }
 }
 
@@ -150,7 +195,9 @@ void Reverb::processEffect (float* l, float* r, int n, bool inputMuted) noexcept
     float gains[numLines];
     for (int i = 0; i < numLines; ++i)
     {
-        gains[i] = std::pow (10.0f, -3.0f * (lineLen[i] / (float) fs) / std::max (0.05f, t60));
+        // the in-loop allpass adds its own delay to the loop (on average)
+        const float loop = lineLen[i] + (tankDiffusion > 0.0f ? tankAp[i].delay : 0.0f);
+        gains[i] = std::pow (10.0f, -3.0f * (loop / (float) fs) / std::max (0.05f, t60));
         damp[i].setLowpass (fs, hiCut);
         lowCut[i].setLowpass (fs, lowCutHz);
     }
@@ -158,17 +205,25 @@ void Reverb::processEffect (float* l, float* r, int n, bool inputMuted) noexcept
     const float shimmerAmount = mode == Shimmer ? 0.55f * param : 0.0f;
     if (mode == Spring)
         for (auto& a : spring) a.g = 0.5f + 0.25f * param;
+    // TEXTURA in Cloud / Ambient: density of the long diffusers (thin .. very thick)
+    const float cloudG = cloudDiffusion > 0.0f
+                           ? juce::jlimit (0.0f, 0.8f, cloudDiffusion + (mode == Shimmer ? 0.0f : 0.25f * (param - 0.5f)))
+                           : 0.0f;
+    for (int d = 0; d < numCloudDiffusers; ++d)
+        cloudL[d].g = cloudR[d].g = cloudG;
+    const float cloudMod = modAmt * 0.5f;
+    const float tankMod = modAmt * 0.25f;
 
     for (int s = 0; s < n; ++s)
     {
         float inL = inputMuted ? 0.0f : l[s];
         float inR = inputMuted ? 0.0f : r[s];
 
-        // pre-delay on the mono-ish sum keeps the image stable
-        preDelay.push (0.5f * (inL + inR));
-        float x = pre >= 1.0f ? preDelay.read (pre) : 0.5f * (inL + inR);
-        float xl = x + 0.25f * (inL - inR) + shimmerFbL;
-        float xr = x - 0.25f * (inL - inR) + shimmerFbR;
+        // true stereo: each side has its own pre-delay and diffusion
+        preDelayL.push (inL);
+        preDelayR.push (inR);
+        float xl = (pre >= 1.0f ? preDelayL.read (pre) : inL) + shimmerFbL;
+        float xr = (pre >= 1.0f ? preDelayR.read (pre) : inR) + shimmerFbR;
 
         if (mode == Spring)
             for (auto& a : spring) { xl = a.process (xl); }
@@ -181,12 +236,22 @@ void Reverb::processEffect (float* l, float* r, int n, bool inputMuted) noexcept
         if (mode == Spring)
             xr = xl;
 
+        if (cloudG > 0.0f)
+            for (int d = 0; d < numCloudDiffusers; ++d)
+            {
+                const float m = cloudMod * cloudLfo[d].sine();
+                xl = cloudL[d].process (xl, cloudL[d].delay + m + cloudMod + 1.0f);
+                xr = cloudR[d].process (xr, cloudR[d].delay - m + cloudMod + 1.0f);
+            }
+
         // read the network
         float out[numLines];
         for (int i = 0; i < numLines; ++i)
         {
-            const float m = modAmt * lineLfo[i].sine();
-            out[i] = lines[i].read (lineLen[i] + m + modAmt + 1.0f);
+            const float lfo = lineLfo[i].sine();
+            out[i] = lines[i].read (lineLen[i] + modAmt * lfo + modAmt + 1.0f);
+            if (tankDiffusion > 0.0f)
+                out[i] = tankAp[i].process (out[i], tankAp[i].delay - tankMod * lfo + tankMod + 1.0f);
         }
 
         // Householder feedback matrix: y = x - (2/N) * sum(x)
@@ -203,11 +268,12 @@ void Reverb::processEffect (float* l, float* r, int n, bool inputMuted) noexcept
             lines[i].push (input * 0.6f + v * gains[i]);
         }
 
-        // decorrelated stereo taps
-        float wetL = out[0] + out[2] + out[4] + out[6] - 0.5f * (out[1] + out[5]);
-        float wetR = out[1] + out[3] + out[5] + out[7] - 0.5f * (out[2] + out[6]);
-        wetL *= 0.35f;
-        wetR *= 0.35f;
+        // stereo taps: the left input feeds the even lines and the right input the odd ones;
+        // the two sums are uncorrelated (wide, and still solid when summed to mono)
+        float wetL = out[0] + out[2] + out[4] + out[6];
+        float wetR = out[1] + out[3] + out[5] + out[7];
+        wetL *= 0.35f * wetGain;
+        wetR *= 0.35f * wetGain;
 
         if (earlyGain > 0.0f)
         {

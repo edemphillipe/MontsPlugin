@@ -4,7 +4,6 @@
 #include "TestUtil.h"
 
 #include "effects/Delay.h"
-#include "effects/DualDelay.h"
 #include "effects/Drives.h"
 #include "effects/Modulation.h"
 #include "effects/Reverb.h"
@@ -599,144 +598,177 @@ void testOrderAndPresets()
     CHECK (energyAtAmp > 0.0f, "AMP block did not receive the reverb output");
     std::printf ("  order, enabled state, parameters and BPM survive save/load\n");
 
-    // a board saved before the dual delay existed keeps its order; the new pedal goes after ECHOES
+    // a board saved by an older version that lacks a pedal keeps its order; the missing
+    // pedal goes back to its default place (the reverb after the delay)
     {
         gsp::Pedalboard old;
         auto v = juce::JSON::parse (json);
         juce::Array<juce::var> kept;
         for (const auto& item : *v["order"].getArray())
-            if (item.toString() != "dualdelay")
+            if (item.toString() != "delay")
                 kept.add (item);
         v.getDynamicObject()->setProperty ("order", kept);
         old.fromVar (v);
         const auto order = old.getOrder();
-        const auto delayPos = std::find (order.begin(), order.end(), old.indexOfType ("delay"));
+        const auto tremPos = std::find (order.begin(), order.end(), old.indexOfType ("tremolo"));
         CHECK (order.front() == reverb, "old saved order was discarded");
-        CHECK (delayPos + 1 != order.end() && *(delayPos + 1) == old.indexOfType ("dualdelay"), "new pedal not placed after ECHOES");
-        std::printf ("  order saved by an older version is kept; the dual delay is added after ECHOES\n");
+        CHECK (tremPos + 1 != order.end() && *(tremPos + 1) == old.indexOfType ("delay"), "missing pedal not placed in its default spot");
+        std::printf ("  order saved by an older version is kept; a missing pedal goes to its default place\n");
     }
 }
 
 
-void testDualDelayLink()
-{
-    gsp::fx::DualDelay d;
-    const int fbL = d.indexOf ("feedbackL"), fbR = d.indexOf ("feedbackR"), lvL = d.indexOf ("levelL"), lvR = d.indexOf ("levelR");
-    const int link = d.indexOf ("link");
-    CHECK (link >= 0 && d.numParams() <= 16, "link param");
-    d.setFromUser (fbL, 0.2f);
-    d.setFromUser (fbR, 0.7f);
-    CHECK (std::abs (d.get (fbL) - 0.2f) < 1e-6f && std::abs (d.get (fbR) - 0.7f) < 1e-6f, "separate by default");
-    d.setFromUser (link, 1.0f); // switching LINK on: R takes L's values
-    CHECK (std::abs (d.get (fbR) - 0.2f) < 1e-6f && std::abs (d.get (lvR) - d.get (lvL)) < 1e-6f, "R follows L when linked");
-    d.setFromUser (fbR, 0.55f); // moving either side moves both
-    d.setFromUser (lvL, 0.8f);
-    CHECK (std::abs (d.get (fbL) - 0.55f) < 1e-6f && std::abs (d.get (lvR) - 0.8f) < 1e-6f, "linked knobs move together");
-    d.setFromUser (link, 0.0f);
-    d.setFromUser (fbL, 0.1f);
-    CHECK (std::abs (d.get (fbR) - 0.55f) < 1e-6f, "unlinked again");
-
-    // the sound: with LINK on, R repeats like L even if its own knob was left elsewhere
-    gsp::fx::DualDelay a;
-    a.enabled = true;
-    a.set ("timeL", 100.0f);
-    a.set ("timeR", 100.0f);
-    a.set ("feedbackL", 0.6f);
-    a.set ("feedbackR", 0.0f);
-    a.set ("voiceR", 0.0f); // same voice on both sides for a fair comparison
-    a.set ("mod", 0.0f);
-    a.set ("link", 1.0f);
-    a.prepare (fs, block);
-    const auto out = run (a, impulse ((int) fs / 2));
-    const double l3 = std::abs (out.l[(size_t) (fs * 0.3)]), r3 = std::abs (out.r[(size_t) (fs * 0.3)]);
-    double lE = 0, rE = 0;
-    for (size_t i = (size_t) (fs * 0.25); i < (size_t) (fs * 0.45); ++i) { lE += out.l[i] * out.l[i]; rE += out.r[i] * out.r[i]; }
-    std::printf ("  LINK: energy of the 3rd/4th repeats L %.3g, R %.3g\n", lE, rE);
-    juce::ignoreUnused (l3, r3);
-    CHECK (rE > 0.5 * lE && lE > 1e-6, "R does not repeat like L when linked");
-}
-
 void testDualDelay()
 {
-    auto d = make<gsp::fx::DualDelay>();
+    using gsp::fx::Delay;
+    auto d = make<Delay>();
     d->enabled = true;
-    for (const char* id : { "feedbackL", "feedbackR", "mod" }) d->set (id, 0.0f);
-    for (const char* id : { "levelL", "levelR", "toneL", "toneR" }) d->set (id, 1.0f);
-    d->set ("voiceL", (float) gsp::fx::DualDelay::Digital);
-    d->set ("voiceR", (float) gsp::fx::DualDelay::Digital);
-    d->set ("timeL", 300.0f);
-    d->set ("timeR", 450.0f);
+    d->set ("mode", (float) Delay::Dual);
+    d->set ("mix", 1.0f);
+    d->set ("feedback", 0.0f);
+    d->set ("mod", 0.0f);
+    d->set ("tone", 1.0f);
+    d->set ("stereo", (float) Delay::LeftRight);
+    d->set ("time", 300.0f);
+    d->set ("time2", 450.0f);
     d->reset();
-
+    // dry gain at mix 1 is 0.5: look for the echoes after the impulse
     auto out = run (*d, impulse ((int) fs));
     const size_t hitL = argmaxAbs (out.l, 100, out.l.size()), hitR = argmaxAbs (out.r, 100, out.r.size());
-    std::printf ("  free: L echo at %zu (expected %d), R echo at %zu (expected %d)\n", hitL, (int) (0.3 * fs), hitR, (int) (0.45 * fs));
+    std::printf ("  L / R: delay 1 on L at %zu (expected %d), delay 2 on R at %zu (expected %d)\n", hitL, (int) (0.3 * fs), hitR, (int) (0.45 * fs));
     CHECK (std::abs ((long) hitL - (long) (0.3 * fs)) <= 3, "L echo at %zu", hitL);
     CHECK (std::abs ((long) hitR - (long) (0.45 * fs)) <= 3, "R echo at %zu", hitR);
+    CHECK (peak (out.r, 100, (size_t) (0.4 * fs)) < 1e-4f && peak (out.l, (size_t) (0.4 * fs), out.l.size()) < 1e-4f, "delays leak across sides in L / R");
 
-    // TAP sync: 120 BPM, L = 1/4 (0.5 s), R = 1/8 dotted (0.375 s)
+    // TAP sync: 120 BPM, delay 1 = 1/4 (0.5 s), delay 2 = 1/8 dotted (0.375 s)
     gsp::fx::TempoClock clock;
     clock.bpm = 120.0;
     d->setTempoClock (&clock);
     d->set ("sync", 1.0f);
-    d->set ("divisionL", (float) gsp::fx::Subdivision::Quarter);
-    d->set ("divisionR", (float) gsp::fx::Subdivision::DottedEighth);
+    d->set ("division", (float) gsp::fx::Subdivision::Quarter);
+    d->set ("division2", (float) gsp::fx::Subdivision::DottedEighth);
     d->reset();
     out = run (*d, impulse ((int) fs));
     const size_t sL = argmaxAbs (out.l, 100, out.l.size()), sR = argmaxAbs (out.r, 100, out.r.size());
-    std::printf ("  TAP 120 BPM: L 1/4 at %zu (expected %d), R 1/8 pontuada at %zu (expected %d)\n", sL, (int) (0.5 * fs), sR, (int) (0.375 * fs));
-    CHECK (std::abs ((long) sL - (long) (0.5 * fs)) <= 3, "synced L at %zu", sL);
-    CHECK (std::abs ((long) sR - (long) (0.375 * fs)) <= 3, "synced R at %zu", sR);
+    std::printf ("  TAP 120 BPM: delay 1 1/4 at %zu (expected %d), delay 2 1/8 pontuada at %zu (expected %d)\n", sL, (int) (0.5 * fs), sR, (int) (0.375 * fs));
+    CHECK (std::abs ((long) sL - (long) (0.5 * fs)) <= 3, "synced delay 1 at %zu", sL);
+    CHECK (std::abs ((long) sR - (long) (0.375 * fs)) <= 3, "synced delay 2 at %zu", sR);
     d->set ("sync", 0.0f);
 
-    // sides are independent: an impulse only on L never reaches R with CROSS at 0
-    auto onlyLeft = [&] (float cross)
-    {
-        d->set ("feedbackL", 0.6f); d->set ("feedbackR", 0.6f); d->set ("cross", cross);
-        d->reset();
-        Stereo s { impulse ((int) fs * 2), std::vector<float> ((size_t) fs * 2, 0.0f) };
-        for (size_t i = 0; i < s.l.size(); i += block)
-            d->process (s.l.data() + i, s.r.data() + i, (int) std::min ((size_t) block, s.l.size() - i));
-        return peak (s.r);
-    };
-    const float leak = onlyLeft (0.0f), crossed = onlyLeft (1.0f);
-    std::printf ("  impulse on L only: R peak %.4f with CROSS 0, %.3f with CROSS 1\n", leak, crossed);
-    CHECK (leak < 1e-6f, "L leaks into R with CROSS 0 (%.6f)", leak);
-    CHECK (crossed > 0.1f, "CROSS does not send repeats to R (%.4f)", crossed);
+    // Ping-pong: every repeat changes side at its own time.
+    // delay 1 (200 ms): L 200, R 400, L 600, R 800 ...; delay 2 (350 ms): R 350, L 700, R 1050 ...
+    d->set ("stereo", (float) Delay::DualPingPong);
+    d->set ("feedback", 0.7f);
+    d->set ("time", 200.0f);
+    d->set ("time2", 350.0f);
+    d->reset();
+    out = run (*d, impulse ((int) fs * 2));
+    auto at = [&] (const std::vector<float>& v, double ms) { const size_t c = (size_t) (ms * 0.001 * fs); return peak (v, c - 40, c + 40); };
+    std::printf ("  ping-pong: 200 ms L %.2f R %.2f | 350 ms L %.2f R %.2f | 400 ms L %.2f R %.2f | 700 ms L %.2f R %.2f\n",
+                 at (out.l, 200), at (out.r, 200), at (out.l, 350), at (out.r, 350), at (out.l, 400), at (out.r, 400), at (out.l, 700), at (out.r, 700));
+    CHECK (at (out.l, 200) > 0.3f && at (out.r, 200) < 0.01f, "delay 1 first repeat should be left only");
+    CHECK (at (out.r, 350) > 0.3f && at (out.l, 350) < 0.01f, "delay 2 first repeat should be right only");
+    CHECK (at (out.r, 400) > 0.15f && at (out.l, 400) < 0.01f, "delay 1 second repeat should be right only");
+    CHECK (at (out.l, 700) > 0.15f && at (out.r, 700) < 0.01f, "delay 2 second repeat should be left only");
+    CHECK (at (out.l, 600) > 0.05f && at (out.r, 800) > 0.03f, "repeats die too fast");
 
-    // each side has its own colour: TONE L bright vs TONE R dark on the same echo
-    d->set ("cross", 0.0f); d->set ("feedbackL", 0.0f); d->set ("feedbackR", 0.0f);
-    d->set ("timeL", 300.0f); d->set ("timeR", 300.0f);
-    d->set ("toneL", 1.0f); d->set ("toneR", 0.0f);
+    // Series: delay 2 repeats what delay 1 plays (300 ms + 200 ms = first R echo at 500 ms)
+    d->set ("stereo", (float) Delay::LeftRight);
+    d->set ("config", (float) Delay::Series);
+    d->set ("feedback", 0.0f);
+    d->set ("time", 300.0f);
+    d->set ("time2", 200.0f);
     d->reset();
     out = run (*d, impulse ((int) fs));
-    auto hf = [] (const std::vector<float>& v)
-    {
-        double e = 0;
-        for (size_t i = 14000; i < 15500; ++i) { const double dlt = v[i] - v[i - 1]; e += dlt * dlt; }
-        return e;
-    };
-    const double ratio = 10.0 * std::log10 (hf (out.l) / std::max (hf (out.r), 1e-30));
-    std::printf ("  TONE L 1 vs TONE R 0: L echo has %.1f dB more high end\n", ratio);
-    CHECK (ratio > 6.0, "tone per side has no effect (%.1f dB)", ratio);
+    std::printf ("  series: R at 200 ms %.3f, at 500 ms %.3f\n", at (out.r, 200), at (out.r, 500));
+    CHECK (at (out.r, 200) < 1e-3f && at (out.r, 500) > 0.3f, "series does not chain the delays");
+    d->set ("config", (float) Delay::Parallel);
 
-    // stability: max repeats, full cross, every voice combination
-    for (int vl = 0; vl < 3; ++vl)
-        for (int vr = 0; vr < 3; ++vr)
+    // stability: max repeats, every wiring
+    for (int config = 0; config < 2; ++config)
+        for (int stereo = 0; stereo < 2; ++stereo)
         {
-            d->set ("voiceL", (float) vl); d->set ("voiceR", (float) vr);
-            d->set ("feedbackL", 1.0f); d->set ("feedbackR", 1.0f); d->set ("cross", 0.5f); d->set ("mod", 1.0f);
-            d->set ("timeL", 120.0f); d->set ("timeR", 170.0f);
+            d->set ("config", (float) config); d->set ("stereo", (float) stereo);
+            d->set ("feedback", 1.0f); d->set ("mod", 1.0f);
+            d->set ("time", 120.0f); d->set ("time2", 170.0f);
             d->reset();
-            Stereo s { sine ((int) fs * 4, 330.0, 0.5f), sine ((int) fs * 4, 330.0, 0.5f) };
-            for (size_t i = 0; i < s.l.size(); i += block)
-                d->process (s.l.data() + i, s.r.data() + i, (int) std::min ((size_t) block, s.l.size() - i));
-            bool finite = true;
-            for (size_t i = 0; i < s.l.size(); ++i) finite = finite && std::isfinite (s.l[i]) && std::isfinite (s.r[i]);
-            CHECK (finite, "NaN with voices %d/%d", vl, vr);
-            CHECK (peak (s.l) < 8.0f && peak (s.r) < 8.0f, "runaway with voices %d/%d: %.1f", vl, vr, std::max (peak (s.l), peak (s.r)));
+            const auto s = run (*d, sine ((int) fs * 4, 330.0, 0.5f));
+            CHECK (allFinite (s.l) && allFinite (s.r), "NaN with config %d stereo %d", config, stereo);
+            CHECK (peak (s.l) < 8.0f && peak (s.r) < 8.0f, "runaway with config %d stereo %d: %.1f", config, stereo, std::max (peak (s.l), peak (s.r)));
         }
-    std::printf ("  max repeats + cross, all 9 voice combinations: stable\n");
+    std::printf ("  max repeats, parallel/series x L-R/ping-pong: stable\n");
+}
+
+void testDelayIsStereo()
+{
+    // with a mono guitar in, the regular voicings still give left and right different repeats
+    using gsp::fx::Delay;
+    for (int mode : { (int) Delay::Digital, (int) Delay::Analog, (int) Delay::Tape, (int) Delay::Modulated })
+    {
+        auto d = make<Delay>();
+        d->enabled = true;
+        d->set ("mode", (float) mode);
+        d->set ("mix", 1.0f);
+        d->set ("feedback", 0.5f);
+        d->set ("time", 250.0f);
+        d->reset();
+        const auto in = guitarLikeSignal ((int) fs, fs);
+        std::vector<float> padded (in);
+        padded.resize ((size_t) fs * 3, 0.0f);
+        const auto out = run (*d, padded);
+        double lr = 0, ll = 0, rr = 0;
+        for (size_t i = (size_t) fs; i < out.l.size(); ++i) { lr += out.l[i] * out.r[i]; ll += out.l[i] * out.l[i]; rr += out.r[i] * out.r[i]; }
+        const double corr = lr / std::sqrt (ll * rr + 1e-30);
+        std::printf ("  %s: L/R correlation of the repeats %.2f\n", Delay::modeNames()[(size_t) mode].c_str(), corr);
+        CHECK (corr < 0.8, "%s repeats are mono (corr %.2f)", Delay::modeNames()[(size_t) mode].c_str(), corr);
+    }
+}
+
+void testStereoEndToEnd()
+{
+    // mono guitar -> AMP -> delay (Dual, ping-pong) -> reverb (Cloud): the output is wide stereo
+    gsp::Pedalboard board;
+    board.prepare (fs, block);
+    auto& delay = board.pedal (board.indexOfType ("delay"));
+    auto& reverb = board.pedal (board.indexOfType ("reverb"));
+    delay.enabled = true;
+    delay.set ("mode", (float) gsp::fx::Delay::Dual);
+    delay.set ("mix", 0.5f);
+    reverb.enabled = true;
+    reverb.set ("mode", (float) gsp::fx::Reverb::Cloud);
+    reverb.set ("mix", 0.4f);
+    // a short noisy pluck (a steady tone would line up by chance at these delay times)
+    std::vector<float> in ((size_t) fs * 3, 0.0f);
+    std::mt19937 rng (3);
+    std::normal_distribution<float> nd (0.0f, 0.2f);
+    for (size_t i = 0; i < (size_t) (0.2 * fs); ++i) in[i] = nd (rng) * (float) std::exp (-(double) i / (0.05 * fs));
+    std::vector<float> l = in, r = in;
+    for (size_t s = 0; s + block <= l.size(); s += block)
+        board.process (l.data() + s, r.data() + s, block, [] (float* al, float* ar, int n)
+        {
+            for (int i = 0; i < n; ++i) ar[i] = al[i] = 0.5f * (al[i] + ar[i]); // the amp is mono
+        });
+    double lr = 0, ll = 0, rr = 0;
+    for (size_t i = (size_t) (0.25 * fs); i < l.size(); ++i) { lr += l[i] * r[i]; ll += l[i] * l[i]; rr += r[i] * r[i]; }
+    const double corr = lr / std::sqrt (ll * rr + 1e-30);
+    std::printf ("  after the note: L/R correlation %.2f (1 = mono)\n", corr);
+    CHECK (corr < 0.5, "the output is not stereo (corr %.2f)", corr);
+}
+
+void testDualDelayPresetMigration()
+{
+    // a preset from 0.5 with the old separate dual delay pedal on: it becomes the delay in Dual mode
+    const auto v = juce::JSON::parse (R"({ "bpm": 100, "order": ["compressor", "amp", "delay", "dualdelay", "reverb"],
+        "pedals": { "dualdelay": { "enabled": true, "onBoard": true,
+            "params": { "timeL": 333, "timeR": 444, "feedbackL": 0.45, "levelL": 0.4, "cross": 1.0, "sync": 0 } } } })");
+    gsp::Pedalboard board;
+    board.fromVar (v);
+    auto& d = board.pedal (board.indexOfType ("delay"));
+    std::printf ("  old dual delay preset -> delay mode %d, time %.0f / %.0f ms, ping-pong %d\n",
+                 d.choice (d.indexOf ("mode")), d.get ("time"), d.get ("time2"), d.choice (d.indexOf ("stereo")));
+    CHECK (d.enabled.load() && d.choice (d.indexOf ("mode")) == gsp::fx::Delay::Dual, "not migrated to Dual");
+    CHECK (std::abs (d.get ("time") - 333.0f) < 0.01f && std::abs (d.get ("time2") - 444.0f) < 0.01f, "times not migrated");
+    CHECK (std::abs (d.get ("feedback") - 0.45f) < 1e-6f && d.choice (d.indexOf ("stereo")) == gsp::fx::Delay::DualPingPong, "settings not migrated");
 }
 
 void testCpuBudget()
@@ -759,18 +791,87 @@ void testCpuBudget()
 }
 } // namespace
 
+
+void testCloudReverb()
+{
+    // Cloud: a slow swell instead of a sharp attack, a dense smooth tail, fuller than the Hall,
+    // and wide stereo
+    struct Result { double tail; size_t peakMs; double kurtosis; double corr; };
+    auto measure = [] (int mode)
+    {
+        gsp::fx::Reverb rv;
+        rv.enabled = true;
+        rv.set ("mode", (float) mode);
+        rv.set ("decay", 3.0f);
+        rv.set ("mix", 1.0f);
+        rv.set ("predelay", 0.0f);
+        rv.prepare (fs, block);
+        std::mt19937 rng (5);
+        std::normal_distribution<float> nd (0.0f, 0.2f);
+        std::vector<float> in ((size_t) fs * 2, 0.0f);
+        for (size_t i = 0; i < (size_t) (0.3 * fs); ++i) in[i] = nd (rng);
+        auto out = run (rv, in);
+        Result res {};
+        res.tail = rms (out.l, (size_t) (0.4 * fs), (size_t) (1.5 * fs));
+        rv.reset();
+        auto imp = run (rv, impulse ((int) fs * 2));
+        imp.l[0] -= 0.5f; imp.r[0] -= 0.5f;
+        std::vector<double> env;
+        for (size_t k = 0; k + 480 < imp.l.size(); k += 480) env.push_back (rms (imp.l, k, k + 480));
+        res.peakMs = (size_t) std::distance (env.begin(), std::max_element (env.begin(), env.end())) * 10;
+        double m2 = 0, m4 = 0, lr = 0, rr = 0;
+        const size_t a = (size_t) (0.3 * fs), n = (size_t) (0.15 * fs);
+        for (size_t i = a; i < a + n; ++i) { const double v = imp.l[i]; m2 += v * v; m4 += v * v * v * v; }
+        res.kurtosis = (m4 / n) / ((m2 / n) * (m2 / n)); // 3 = noise-like (fully dense)
+        m2 = 0;
+        for (size_t i = 2000; i < imp.l.size(); ++i) { lr += imp.l[i] * imp.r[i]; m2 += imp.l[i] * imp.l[i]; rr += imp.r[i] * imp.r[i]; }
+        res.corr = lr / std::sqrt (m2 * rr);
+        return res;
+    };
+    const auto hall = measure (gsp::fx::Reverb::Hall), cloud = measure (gsp::fx::Reverb::Cloud);
+    std::printf ("  Hall : tail rms %.3f, swell peaks at %zu ms, density (kurtosis) %.1f, L/R corr %.2f\n", hall.tail, hall.peakMs, hall.kurtosis, hall.corr);
+    std::printf ("  Cloud: tail rms %.3f, swell peaks at %zu ms, density (kurtosis) %.1f, L/R corr %.2f\n", cloud.tail, cloud.peakMs, cloud.kurtosis, cloud.corr);
+    CHECK (cloud.peakMs >= 150 && cloud.peakMs > hall.peakMs, "Cloud has no slow swell (%zu ms)", cloud.peakMs);
+    CHECK (cloud.tail > hall.tail * 1.2, "Cloud tail not fuller than the Hall");
+    CHECK (cloud.tail > 0.06, "Cloud tail too quiet (%.3f)", cloud.tail);
+    CHECK (cloud.kurtosis < 4.5, "Cloud tail is grainy (kurtosis %.1f)", cloud.kurtosis);
+    CHECK (std::abs (cloud.corr) < 0.4, "Cloud tail not wide (corr %.2f)", cloud.corr);
+}
+
+void testReverbTrueStereo()
+{
+    // a signal only on the left comes back on both sides, but mostly on its own side first
+    gsp::fx::Reverb rv;
+    rv.enabled = true;
+    rv.set ("mode", (float) gsp::fx::Reverb::Cloud);
+    rv.set ("mix", 1.0f);
+    rv.prepare (fs, block);
+    Stereo s { impulse ((int) fs), std::vector<float> ((size_t) fs, 0.0f) };
+    for (size_t i = 0; i < s.l.size(); i += block)
+        rv.process (s.l.data() + i, s.r.data() + i, block);
+    s.l[0] -= 0.5f;
+    const double early = rms (s.l, (size_t) (0.09 * fs), (size_t) (0.3 * fs)), earlyR = rms (s.r, (size_t) (0.09 * fs), (size_t) (0.3 * fs));
+    std::printf ("  left-only input, 90..300 ms: L %.4f R %.4f; later both sides ring (R %.4f)\n", early, earlyR, rms (s.r, (size_t) (0.3 * fs), s.r.size()));
+    CHECK (early > 2.0 * earlyR, "input side is not kept (L %.4f R %.4f)", early, earlyR);
+    CHECK (rms (s.r, (size_t) (0.3 * fs), s.r.size()) > 1e-3, "the tail does not spread to the other side");
+}
+
 void runEffectTests()
 {
     runTest ("Pedals: every pedal and mode is stable", testAllPedalsStable);
     runTest ("Pedals: bypass is transparent", testBypassIsTransparent);
     runTest ("Pedals: on/off switching without clicks", testSwitchingIsClickFree);
     runTest ("Delay: time and TAP sync", testDelayTiming);
-    runTest ("Dual delay: independent L/R time, tone, cross, stability", testDualDelay);
-    runTest ("Dual delay: LINK repeats and level", testDualDelayLink);
+    runTest ("Delay Dual: two times, ping-pong, series, stability", testDualDelay);
+    runTest ("Delay: regular voicings are stereo", testDelayIsStereo);
+    runTest ("Delay Dual: old dual delay presets are converted", testDualDelayPresetMigration);
+    runTest ("Stereo end to end: delay + reverb after the amp", testStereoEndToEnd);
     runTest ("Pedalboard: pedals taken off the board", testPedalsOffTheBoard);
     runTest ("Delay: ping pong alternates sides", testPingPong);
     runTest ("Delay: reverse", testReverseDelay);
     runTest ("Reverb: decay time and stereo", testReverbDecay);
+    runTest ("Reverb: Cloud swell, density, level and width", testCloudReverb);
+    runTest ("Reverb: true stereo input", testReverbTrueStereo);
     runTest ("Reverb: shimmer cannot run away", testShimmerStable);
     runTest ("Reverb: tail keeps ringing when switched off", testReverbTailWhenBypassed);
     runTest ("Drives: gain adds distortion, low aliasing", testDrives);

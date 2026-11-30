@@ -1,7 +1,6 @@
 #include "engine/Pedalboard.h"
 
 #include "effects/Delay.h"
-#include "effects/DualDelay.h"
 #include "effects/Drives.h"
 #include "effects/Modulation.h"
 #include "effects/Reverb.h"
@@ -23,7 +22,6 @@ Pedalboard::Pedalboard()
     pedals.push_back (std::make_unique<fx::Phaser>());
     pedals.push_back (std::make_unique<fx::Tremolo>());
     pedals.push_back (std::make_unique<fx::Delay>());
-    pedals.push_back (std::make_unique<fx::DualDelay>());
     pedals.push_back (std::make_unique<fx::Reverb>());
 
     for (auto& p : pedals)
@@ -138,6 +136,47 @@ juce::var Pedalboard::toVar() const
     return juce::var (root);
 }
 
+// Up to version 0.5 the dual delay was a separate pedal ("dualdelay"). It is now the Dual mode
+// of the delay: a preset that used it switches the delay to Dual with the same settings
+// (unless the delay itself was also on, which keeps the delay as it was saved).
+void Pedalboard::migrateDualDelay (const juce::var& v)
+{
+    auto* pedalsObj = v["pedals"].getDynamicObject();
+    if (pedalsObj == nullptr)
+        return;
+    const auto old = pedalsObj->getProperty ("dualdelay");
+    const int delayIndex = indexOfType ("delay");
+    if (! old.isObject() || delayIndex < 0 || ! (bool) old["enabled"])
+        return;
+    if (old.hasProperty ("onBoard") && ! (bool) old["onBoard"])
+        return;
+    auto& delay = *pedals[(size_t) delayIndex];
+    if (delay.enabled.load())
+        return;
+    auto* params = old["params"].getDynamicObject();
+    if (params == nullptr)
+        return;
+    auto copy = [&] (const char* from, const char* to)
+    {
+        if (params->hasProperty (from))
+            delay.set (to, (float) params->getProperty (from));
+    };
+    copy ("sync", "sync");
+    copy ("timeL", "time");
+    copy ("timeR", "time2");
+    copy ("divisionL", "division");
+    copy ("divisionR", "division2");
+    copy ("feedbackL", "feedback");
+    copy ("toneL", "tone");
+    copy ("mod", "mod");
+    copy ("levelL", "mix");
+    delay.set ("mode", 6.0f); // Dual
+    delay.set ("config", 0.0f);
+    delay.set ("stereo", (float) params->getProperty ("cross") >= 0.5f ? 1.0f : 0.0f);
+    delay.onBoard = true;
+    delay.enabled = true;
+}
+
 void Pedalboard::fromVar (const juce::var& v)
 {
     if (! v.isObject())
@@ -164,6 +203,8 @@ void Pedalboard::fromVar (const juce::var& v)
                 }
         }
     }
+
+    migrateDualDelay (v);
 
     if (auto* arr = v["order"].getArray())
     {
