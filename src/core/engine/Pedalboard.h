@@ -68,6 +68,7 @@ public:
 
 private:
     static bool isValidOrder (const std::vector<int>& order, int numPedals);
+    void migrateDualDelay (const juce::var&);
 
     std::vector<std::unique_ptr<fx::Effect>> pedals;
     fx::TempoClock clock;

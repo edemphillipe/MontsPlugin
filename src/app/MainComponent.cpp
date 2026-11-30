@@ -387,9 +387,24 @@ void MainComponent::audioDeviceIOCallbackWithContext (const float* const* inputs
     float* l = mixL.get();
     float* r = mixR.get();
     studioEngine.process (in, l, r, numSamples, chainAdapter);
+    int activeOutputs = 0;
+    for (int c = 0; c < numOutputs; ++c)
+        activeOutputs += outputs[c] != nullptr ? 1 : 0;
     for (int c = 0; c < numOutputs; ++c)
         if (outputs[c] != nullptr)
-            juce::FloatVectorOperations::copy (outputs[c], (c % 2 == 0 || numOutputs == 1) ? l : r, numSamples);
+        {
+            if (activeOutputs == 1)
+            {
+                // a single output: sum both sides, so nothing of the stereo effects is lost
+                juce::FloatVectorOperations::copy (outputs[c], l, numSamples);
+                juce::FloatVectorOperations::add (outputs[c], r, numSamples);
+                juce::FloatVectorOperations::multiply (outputs[c], 0.5f, numSamples);
+            }
+            else
+            {
+                juce::FloatVectorOperations::copy (outputs[c], (c % 2 == 0) ? l : r, numSamples);
+            }
+        }
 }
 
 // ======================================================================= ui
