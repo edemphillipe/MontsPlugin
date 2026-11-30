@@ -15,7 +15,8 @@ target_sources(GuitarStudioPro PRIVATE
     CaptureBrowser.cpp
     PedalboardView.cpp
     StudioView.cpp
-    MidiControl.cpp)
+    MidiControl.cpp
+    LatencyPanel.cpp)
 
 target_compile_definitions(GuitarStudioPro PRIVATE
     JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:GuitarStudioPro,JUCE_PRODUCT_NAME>"

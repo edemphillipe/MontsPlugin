@@ -25,6 +25,7 @@ target_include_directories(gsp_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(gsp_tests PRIVATE
     GSP_NAM_EXAMPLES="${GSP_NAM_EXAMPLE_MODELS}"
     GSP_AIDA_MODEL="${GSP_TEST_AIDA_MODEL}"
+    GSP_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data"
     JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
 target_link_libraries(gsp_tests PRIVATE
     gsp_core gsp_reference_nam gsp_reference_aida juce::juce_dsp

@@ -19,6 +19,8 @@ add_library(gsp_core INTERFACE)
 target_sources(gsp_core INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/captures/CaptureLoader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsp/Resampler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/studio/Transpose.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/studio/Mastering.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/SignalChain.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/Pedalboard.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/effects/Drives.cpp
@@ -31,9 +33,11 @@ target_sources(gsp_core INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/presets/PresetStore.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/studio/StudioEngine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/studio/Project.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/midi/MidiMap.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/midi/MidiMap.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/studio/LatencyCalibrator.cpp)
 target_include_directories(gsp_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(gsp_core INTERFACE
+    signalsmith-stretch
     gsp_capture_nam
     gsp_capture_aida
     juce::juce_audio_basics
@@ -43,4 +47,7 @@ target_link_libraries(gsp_core INTERFACE
 target_compile_definitions(gsp_core INTERFACE
     JUCE_USE_CURL=0
     JUCE_WEB_BROWSER=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0)
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    # reference music: MP3 everywhere, and M4A/AAC/WMA through the system on Windows (CoreAudio does it on the Mac)
+    JUCE_USE_MP3AUDIOFORMAT=1
+    JUCE_USE_WINDOWS_MEDIA_FORMAT=1)
