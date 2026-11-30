@@ -82,6 +82,10 @@ private:
     juce::ToggleButton clickToggle { juce::String::fromUTF8 ("Metrônomo") };
     juce::Slider clickVolume;
     juce::TextButton exportButton { "Exportar mix" };
+public:
+    juce::TextButton latencyButton { juce::String::fromUTF8 ("Latência...") };
+    std::function<void()> onLatency;
+private:
 
     // reference music
     juce::TextButton refButton { juce::String::fromUTF8 ("Música de referência...") }, refRemove { "Remover" };

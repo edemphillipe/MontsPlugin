@@ -271,6 +271,7 @@ MainComponent::MainComponent (juce::PropertiesFile& s) : settings (s)
     studioTab.setTooltip (utf8 ("Gravação multipista, mixer, reamp e música de referência"));
     addChildComponent (studioView);
     studioView.checkAudio = [this] { return audioProblem(); };
+    studioView.onLatency = [this] { showLatencyPanel(); };
     studioProject.toneProvider = [this] { return boardStateVar(); };
     studioView.onLoadTone = [this] (const juce::var& tone)
     {
@@ -361,6 +362,7 @@ void MainComponent::audioDeviceAboutToStart (juce::AudioIODevice* device)
     mixR.allocate ((size_t) silenceSize, true);
     studioEngine.prepare (device->getCurrentSampleRate(), block);
     deviceLatency = device->getInputLatencyInSamples() + device->getOutputLatencyInSamples();
+    calibrator.prepare (device->getCurrentSampleRate());
     studioNeedsRebuild = true; // the takes must be re-read at the new sample rate
 }
 
@@ -386,7 +388,14 @@ void MainComponent::audioDeviceIOCallbackWithContext (const float* const* inputs
     // guitar chain + recording + playback of the tracks
     float* l = mixL.get();
     float* r = mixR.get();
-    studioEngine.process (in, l, r, numSamples, chainAdapter);
+    if (calibrator.isRunning())
+    {
+        // latency measurement: only the test clicks go out
+        calibrator.process (in, l, numSamples);
+        juce::FloatVectorOperations::copy (r, l, numSamples);
+    }
+    else
+        studioEngine.process (in, l, r, numSamples, chainAdapter);
     int activeOutputs = 0;
     for (int c = 0; c < numOutputs; ++c)
         activeOutputs += outputs[c] != nullptr ? 1 : 0;
@@ -427,6 +436,22 @@ void MainComponent::timerCallback()
         if (midiSaveCountdown > 0 && --midiSaveCountdown == 0)
             saveState();
 
+        if (calibrationPending && calibrator.isFinished())
+        {
+            calibrationPending = false;
+            const auto res = calibrator.analyse();
+            if (res.ok)
+                settings.setValue ("latency:" + latencyKey(), res.samples);
+            updateRecordingLatency();
+            if (latencyPanel != nullptr)
+            {
+                latencyPanel->setMeasuring (false);
+                latencyPanel->setInfo (latencyInfo());
+                latencyPanel->setStatus (res.ok ? utf8 ("Medido: ") + juce::String (res.milliseconds, 2) + utf8 (" ms. As próximas gravações já ficam alinhadas com isso.")
+                                                : res.error, ! res.ok);
+            }
+        }
+
         // Development aid: with GSP_FAKE_MIDI=<file> set, lines like "cc 1 20 127",
         // "note 1 60 100" or "pc 1 3" written to that file are played as MIDI input
         // (lets the MIDI features be checked on a machine without a controller).
@@ -462,7 +487,7 @@ void MainComponent::timerCallback()
     studioEngine.bpm = chain.getPedalboard().tempo().bpm.load();
     if (studioNeedsRebuild.exchange (false))
     {
-        studioProject.setLatencySamples (deviceLatency.load());
+        updateRecordingLatency();
         juce::String ignored;
         studioProject.rebuild (ignored);
         studioView.refresh();
@@ -1273,6 +1298,77 @@ void MainComponent::showMidiPanel()
     panel->rebuild();
     midiPanel = panel.get();
     juce::CallOutBox::launchAsynchronously (std::move (panel), midiButton.getScreenBounds(), nullptr);
+}
+
+// ======================================================================= latency
+juce::String MainComponent::latencyKey() const
+{
+    if (auto* d = deviceManager.getCurrentAudioDevice())
+        return (d->getTypeName() + "|" + d->getName() + "|" + juce::String ((int) d->getCurrentSampleRate()) + "|"
+                + juce::String (d->getCurrentBufferSizeSamples())).replaceCharacters (" <>&\"'", "______");
+    return {};
+}
+
+LatencyPanel::Info MainComponent::latencyInfo() const
+{
+    LatencyPanel::Info i;
+    if (auto* d = deviceManager.getCurrentAudioDevice())
+    {
+        i.deviceType = d->getTypeName();
+        i.deviceName = d->getName();
+        i.rate = d->getCurrentSampleRate();
+        i.buffer = d->getCurrentBufferSizeSamples();
+        i.reported = d->getInputLatencyInSamples() + d->getOutputLatencyInSamples();
+        const auto key = "latency:" + latencyKey();
+        i.measured = settings.containsKey (key) ? settings.getIntValue (key) : -1;
+        i.fineMs = settings.getDoubleValue ("latencyFineMs", 0.0);
+        i.used = juce::jmax (0, (i.measured >= 0 ? i.measured : i.reported) + (int) std::lround (i.fineMs * i.rate / 1000.0));
+    }
+    return i;
+}
+
+void MainComponent::updateRecordingLatency()
+{
+    studioProject.setLatencySamples (latencyInfo().used);
+}
+
+void MainComponent::showLatencyPanel()
+{
+    auto panel = std::make_unique<LatencyPanel>();
+    panel->setInfo (latencyInfo());
+    panel->onOpenAudioSettings = [this] { showAudioSettings(); };
+    panel->onMeasure = [this]
+    {
+        if (deviceManager.getCurrentAudioDevice() == nullptr)
+            return;
+        studioProject.stop();
+        calibrator.start();
+        calibrationPending = true;
+        if (latencyPanel != nullptr)
+        {
+            latencyPanel->setMeasuring (true);
+            latencyPanel->setStatus (utf8 ("Medindo... (deixe o cabo ligado)"), false);
+        }
+    };
+    panel->onUseDriver = [this]
+    {
+        settings.removeValue ("latency:" + latencyKey());
+        updateRecordingLatency();
+        if (latencyPanel != nullptr)
+        {
+            latencyPanel->setInfo (latencyInfo());
+            latencyPanel->setStatus (utf8 ("Usando o valor do driver."), false);
+        }
+    };
+    panel->onFineChanged = [this] (double v)
+    {
+        settings.setValue ("latencyFineMs", v);
+        updateRecordingLatency();
+        if (latencyPanel != nullptr)
+            latencyPanel->setInfo (latencyInfo());
+    };
+    latencyPanel = panel.get();
+    juce::CallOutBox::launchAsynchronously (std::move (panel), studioView.latencyButton.getScreenBounds(), nullptr);
 }
 
 } // namespace gsp::ui

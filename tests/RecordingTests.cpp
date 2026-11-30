@@ -413,6 +413,39 @@ void testLiveSoundUnchanged()
     CHECK (maxDiff < 1.0e-6 && rms (dl) > 0.01, "studio changes the live sound (%g)", maxDiff);
 }
 
+// how long after the guitar note starts does the sound come out of the chain?
+void testChainAddsNoDelay()
+{
+    for (int pedalsOn = 0; pedalsOn < 2; ++pedalsOn)
+    {
+        gsp::SignalChain chain;
+        chain.prepare (fs, block);
+        chain.ampSource = (int) gsp::SignalChain::sourceAmpModel;
+        chain.gateEnabled = false;
+        auto& board = chain.getPedalboard();
+        for (int i = 0; i < board.size(); ++i)
+            board.pedal (i).enabled = pedalsOn == 1;
+        const int start = 4000;
+        std::vector<float> in (24000, 0.0f);
+        for (int i = start; i < (int) in.size(); ++i)
+            in[(size_t) i] = 0.3f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 110.0 * (i - start) / fs);
+        std::vector<float> l (in.size()), r (in.size());
+        for (size_t s0 = 0; s0 < in.size(); s0 += block)
+        {
+            float* o[] = { l.data() + s0, r.data() + s0 };
+            chain.process (in.data() + s0, o, 2, (int) std::min ((size_t) block, in.size() - s0));
+        }
+        float peak = 0.0f;
+        for (float v : l) peak = std::max (peak, std::abs (v));
+        int onset = -1;
+        for (int i = 0; i < (int) l.size(); ++i)
+            if (std::abs (l[(size_t) i]) > 0.02f * peak) { onset = i; break; }
+        const double ms = 1000.0 * (onset - start) / fs;
+        std::printf ("  pedals %s: sound comes out %.2f ms after the note (%d samples)\n", pedalsOn ? "all on" : "off", ms, onset - start);
+        CHECK (onset >= start && ms < 1.0, "chain delay %.2f ms", ms);
+    }
+}
+
 // play the project with a silent live input and return where the loudest sample of the
 // left channel is and how loud it is
 std::pair<int, float> playPeak (StudioEngine& engine, Project& project, int length)
@@ -570,6 +603,73 @@ void runRecordingTests()
     runTest ("Recording: read-ahead playback from the middle", testBufferedPlayback);
     runTest ("Recording: session file", testSessionJson);
     runTest ("Recording: live sound unchanged through the studio", testLiveSoundUnchanged);
+    runTest ("Latency: the chain itself adds no delay", testChainAddsNoDelay);
     runTest ("Recording: take history and the tone of each take", testTakesAndTone);
     runTest ("Recording: rename and delete a project", testRenameAndTrash);
+}
+
+// ------------------------------------------------------------------ latency calibration
+#include "studio/LatencyCalibrator.h"
+
+namespace
+{
+// runs the calibrator against a simulated interface: output -> delay -> gain -> filter -> noise -> input
+gsp::studio::LatencyCalibrator::Result simulateLoopback (int delay, float gain, float noise, bool lowpass, int block, unsigned seed = 1)
+{
+    gsp::studio::LatencyCalibrator cal;
+    cal.prepare (48000.0);
+    cal.start();
+    std::vector<float> line ((size_t) delay + 1, 0.0f);
+    size_t w = 0;
+    std::mt19937 rng (seed);
+    std::normal_distribution<float> nd (0.0f, 1.0f);
+    std::vector<float> in ((size_t) block), out ((size_t) block);
+    float lp = 0.0f, prevOut = 0.0f;
+    int guard = 0;
+    while (cal.isRunning() && guard++ < 100000)
+    {
+        cal.process (in.data(), out.data(), block);
+        // what comes back in the next callback (a real interface is never faster than one block)
+        for (int i = 0; i < block; ++i)
+        {
+            line[w] = out[(size_t) i];
+            w = (w + 1) % line.size();
+            float s = line[w] * gain; // sample sent `delay` samples ago
+            if (lowpass) { lp += 0.5f * (s - lp); s = lp; }
+            in[(size_t) i] = s + noise * nd (rng);
+            prevOut = s;
+        }
+    }
+    juce::ignoreUnused (prevOut);
+    return cal.analyse();
+}
+
+void testLatencyCalibration()
+{
+    for (int delay : { 300, 1234, 4100, 16000 })
+    {
+        const auto r = simulateLoopback (delay, 0.3f, 0.0005f, false, 256);
+        // the simulated input arrives one callback later (as in a real interface), so the
+        // whole round trip is the cable delay plus one block
+        std::printf ("  loopback %d + 256 samples -> measured %d (%.2f ms), spread %d\n", delay, r.samples, r.milliseconds, r.spread);
+        CHECK (r.ok && r.samples == delay + 256, "delay %d measured %d (%s)", delay, r.samples, r.error.toRawUTF8());
+    }
+    const auto inverted = simulateLoopback (777, -0.05f, 0.0005f, false, 64);
+    CHECK (inverted.ok && inverted.samples == 777 + 64, "inverted polarity, weak signal: %d", inverted.samples);
+    const auto filtered = simulateLoopback (500, 0.3f, 0.0005f, true, 512);
+    CHECK (filtered.ok && std::abs (filtered.samples - (500 + 512 + 1)) <= 1, "through a low-pass (interface filters): %d", filtered.samples);
+
+    const auto silent = simulateLoopback (500, 0.0f, 0.0005f, false, 256);
+    CHECK (! silent.ok && silent.error.isNotEmpty(), "no cable: error");
+    std::printf ("  no cable: %s\n", silent.error.toRawUTF8());
+    const auto clipped = simulateLoopback (500, 3.0f, 0.0f, false, 256);
+    CHECK (! clipped.ok, "clipping refused");
+    const auto noisy = simulateLoopback (500, 0.3f, 0.3f, false, 256);
+    CHECK (! noisy.ok, "buried in noise: refused (%s)", noisy.error.toRawUTF8());
+}
+} // namespace
+
+void runLatencyTests()
+{
+    runTest ("Recording: latency calibration with a loopback cable", testLatencyCalibration);
 }

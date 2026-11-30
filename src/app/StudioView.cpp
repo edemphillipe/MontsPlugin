@@ -163,6 +163,8 @@ StudioView::StudioView (StudioEngine& e, studio::Project& p, juce::PropertiesFil
     clickVolume.onDragEnd = [this] { project.save(); };
     exportButton.setTooltip (utf8 ("Junta todas as faixas (com volume, pan, mudo e solo) e a música de referência num WAV estéreo"));
     exportButton.onClick = [this] { exportMix(); };
+    latencyButton.setTooltip (utf8 ("Atraso da interface: medir com um cabo para a gravação ficar no tempo certo, e dicas para ouvir com menos atraso"));
+    latencyButton.onClick = [this] { if (onLatency) onLatency(); };
 
     refButton.onClick = [this] { chooseReference(); };
     refButton.setTooltip (utf8 ("Carregar uma música para tocar junto (WAV, AIFF, FLAC, MP3, OGG...)"));
@@ -182,7 +184,7 @@ StudioView::StudioView (StudioEngine& e, studio::Project& p, juce::PropertiesFil
 
     for (juce::Component* c : std::initializer_list<juce::Component*> {
              &projectSelect, &newProjectButton, &projectMenuButton, &toStartButton, &playButton, &stopButton, &recordButton,
-             &timeLabel, &clickToggle, &clickVolume, &exportButton, &refButton, &refRemove, &refName, &refVolume, &refMute, &noticeLabel })
+             &timeLabel, &clickToggle, &clickVolume, &exportButton, &latencyButton, &refButton, &refRemove, &refName, &refVolume, &refMute, &noticeLabel })
         addAndMakeVisible (c);
 
     project.onChanged = [this] { needsRefresh = true; };
@@ -674,6 +676,8 @@ void StudioView::resized()
     top.removeFromLeft (8);
     timeLabel.setBounds (top.removeFromLeft (100));
     exportButton.setBounds (top.removeFromRight (110));
+    top.removeFromRight (6);
+    latencyButton.setBounds (top.removeFromRight (90));
     top.removeFromRight (16);
     clickVolume.setBounds (top.removeFromRight (90).reduced (0, 5));
     clickToggle.setBounds (top.removeFromRight (104));

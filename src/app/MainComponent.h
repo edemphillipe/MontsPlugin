@@ -7,6 +7,9 @@
 #include "LookAndFeel.h"
 #include "Widgets.h"
 #include "MidiControl.h"
+#include "LatencyPanel.h"
+
+#include "studio/LatencyCalibrator.h"
 
 #include "engine/SignalChain.h"
 #include "presets/PresetStore.h"
@@ -44,6 +47,14 @@ private:
     void showMidiBanner (const juce::String& text, double seconds);
     void loadPresetAt (int index);
     juce::String describeMidi (const juce::String& target) const;
+    // latency
+    juce::String latencyKey() const;          // device + rate + buffer
+    void updateRecordingLatency();
+    LatencyPanel::Info latencyInfo() const;
+    void showLatencyPanel();
+    studio::LatencyCalibrator calibrator;
+    bool calibrationPending = false;
+    juce::Component::SafePointer<LatencyPanel> latencyPanel;
     void setBpm (double bpm);
     // audio
     void audioDeviceIOCallbackWithContext (const float* const* inputs, int numInputs,
