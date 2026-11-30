@@ -7,12 +7,15 @@ namespace gsp::studio
 
 // ================================================================ FilePlayer
 FilePlayer::FilePlayer (std::unique_ptr<juce::AudioFormatReader> reader, double deviceRate, int maxBlockIn,
-                        juce::TimeSliceThread* thread, juce::int64 startSample)
-    : start (startSample), maxBlock (juce::jmax (1, maxBlockIn))
+                        juce::TimeSliceThread* thread, juce::int64 fileStartIn, juce::int64 windowBegin, juce::int64 windowEnd)
+    : fileStart (fileStartIn), maxBlock (juce::jmax (1, maxBlockIn))
 {
     jassert (reader != nullptr);
     ratio = reader->sampleRate > 0.0 ? reader->sampleRate / deviceRate : 1.0;
-    length = (juce::int64) std::floor ((double) reader->lengthInSamples / ratio);
+    const auto length = (juce::int64) std::floor ((double) reader->lengthInSamples / ratio);
+    begin = juce::jmax (windowBegin, fileStart);
+    end = juce::jmax (begin, juce::jmin (windowEnd, fileStart + length));
+    fade = (int) juce::jmin ((juce::int64) juce::jmax (1, (int) (deviceRate * 0.0015)), juce::jmax ((juce::int64) 1, (end - begin) / 2));
 
     source = std::make_unique<juce::AudioFormatReaderSource> (reader.release(), true);
     positionable = source.get();
@@ -20,7 +23,7 @@ FilePlayer::FilePlayer (std::unique_ptr<juce::AudioFormatReader> reader, double 
     if (thread != nullptr)
     {
         buffering = std::make_unique<juce::BufferingAudioSource> (source.get(), *thread, false,
-                                                                  (int) juce::jmax (32768.0, deviceRate * 2.0), 2, true);
+                                                                  (int) juce::jmax (32768.0, deviceRate * 1.0), 2, true);
         positionable = buffering.get();
         top = buffering.get();
     }
@@ -31,6 +34,7 @@ FilePlayer::FilePlayer (std::unique_ptr<juce::AudioFormatReader> reader, double 
         top = resampler.get();
     }
     top->prepareToPlay (maxBlock, deviceRate);
+    seek (begin);
 }
 
 FilePlayer::~FilePlayer()
@@ -41,8 +45,8 @@ FilePlayer::~FilePlayer()
 
 void FilePlayer::seek (juce::int64 timelinePosition)
 {
-    const auto local = juce::jmax ((juce::int64) 0, timelinePosition - start);
-    positionable->setNextReadPosition ((juce::int64) std::llround ((double) local * ratio));
+    const auto p = juce::jlimit (begin, end, timelinePosition);
+    positionable->setNextReadPosition ((juce::int64) std::llround ((double) (p - fileStart) * ratio));
     if (resampler != nullptr)
         resampler->flushBuffers();
 }
@@ -62,16 +66,26 @@ void FilePlayer::read (juce::int64 pos, float* l, float* r, int n) noexcept
 {
     juce::FloatVectorOperations::clear (l, n);
     juce::FloatVectorOperations::clear (r, n);
-    const auto local = pos - start;
-    if (local + n <= 0 || local >= length)
+    if (pos + n <= begin || pos >= end)
         return;
-    const int skip = local < 0 ? (int) -local : 0;
-    const int count = (int) juce::jmin ((juce::int64) (n - skip), length - juce::jmax ((juce::int64) 0, local));
+    const int skip = pos < begin ? (int) (begin - pos) : 0;
+    const int count = (int) juce::jmin ((juce::int64) (n - skip), end - juce::jmax (pos, begin));
     if (count <= 0)
         return;
     float* channels[] = { l, r };
     juce::AudioBuffer<float> view (channels, 2, n);
     top->getNextAudioBlock (juce::AudioSourceChannelInfo (&view, skip, count));
+    // short fades at the clip edges: no clicks where a clip was cut
+    for (int i = skip; i < skip + count; ++i)
+    {
+        const auto t = pos + i;
+        const auto fromBegin = t - begin, toEnd = end - 1 - t;
+        if (fromBegin >= fade && toEnd >= fade)
+            continue;
+        const float g = (float) juce::jmin (fromBegin, toEnd) / (float) fade;
+        l[i] *= g;
+        r[i] *= g;
+    }
 }
 
 // ================================================================ StudioEngine
@@ -87,7 +101,7 @@ void StudioEngine::prepare (double rate, int block)
         state = State::stopped;
         sampleRate = rate > 0.0 ? rate : 48000.0;
         maxBlock = juce::jmax (16, block);
-        scratch.setSize (5, maxBlock, false, true, false);
+        scratch.setSize (7, maxBlock, false, true, false);
         oldGraph = std::move (graph); // the player positions/ratios are no longer valid
     }
 }
@@ -112,24 +126,26 @@ void StudioEngine::seek (juce::int64 pos)
         if (graph != nullptr)
         {
             for (auto& t : graph->tracks)
-                if (t != nullptr)
-                    t->seek (pos);
+                for (auto& c : t)
+                    c->seek (pos);
             if (graph->backing != nullptr)
                 graph->backing->seek (pos);
-            if (graph->reampSource != nullptr)
-                graph->reampSource->seek (pos);
+            for (auto& c : graph->reampSources)
+                c->seek (pos);
         }
     }
     // the audio thread does not read the players while stopped, so waiting here is safe
     if (graph != nullptr)
     {
         for (auto& t : graph->tracks)
-            if (t != nullptr)
-                t->waitUntilReady();
+            for (auto& c : t)
+                if (c->getEnd() > pos)
+                    c->waitUntilReady();
         if (graph->backing != nullptr)
             graph->backing->waitUntilReady();
-        if (graph->reampSource != nullptr)
-            graph->reampSource->waitUntilReady();
+        for (auto& c : graph->reampSources)
+            if (c->getEnd() > pos)
+                c->waitUntilReady();
     }
 }
 
@@ -146,13 +162,15 @@ void StudioEngine::play()
 }
 
 void StudioEngine::record (std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> di,
-                           std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> wet, int replacedTrack)
+                           std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> wet, int replacedTrack,
+                           juce::int64 punchFrom)
 {
     const juce::SpinLock::ScopedLockType sl (lock);
     diWriter = std::move (di);
     wetWriter = std::move (wet);
     specialTrack = replacedTrack;
-    startPosition = position.load();
+    punchIn = juce::jmax (position.load(), punchFrom);
+    startPosition = punchIn;
     endReached = false;
     dropped = 0;
     lastGainL.fill (-1.0f);
@@ -198,6 +216,12 @@ void StudioEngine::mixFile (FilePlayer& p, juce::int64 pos, float* outL, float* 
     float* fl = scratch.getWritePointer (2);
     float* fr = scratch.getWritePointer (3);
     p.read (pos, fl, fr, n);
+    mixBuffer (fl, fr, outL, outR, n, gainL, gainR, lastL, lastR);
+}
+
+void StudioEngine::mixBuffer (const float* fl, const float* fr, float* outL, float* outR, int n, float gainL, float gainR,
+                              float& lastL, float& lastR) noexcept
+{
     if (lastL < 0.0f)
     {
         lastL = gainL;
@@ -272,26 +296,33 @@ void StudioEngine::process (const float* liveIn, float* outL, float* outR, int n
     if (st == State::reamping)
     {
         float* di = scratch.getWritePointer (4);
-        if (graph != nullptr && graph->reampSource != nullptr)
-            graph->reampSource->read (pos, di, scratch.getWritePointer (2), n);
-        else
-            juce::FloatVectorOperations::clear (di, n);
+        juce::FloatVectorOperations::clear (di, n);
+        if (graph != nullptr)
+            for (auto& c : graph->reampSources)
+            {
+                if (pos + n <= c->getStart() || pos >= c->getEnd())
+                    continue;
+                c->read (pos, scratch.getWritePointer (5), scratch.getWritePointer (6), n);
+                juce::FloatVectorOperations::add (di, scratch.getReadPointer (5), n);
+            }
         in = di;
     }
 
     chain.run (in, outL, outR, n);
 
-    // ---- record
-    if (st == State::recording || st == State::reamping)
+    // ---- record (a recording starts writing at the punch-in point, after the pre-roll)
+    const int writeFrom = st == State::recording ? (int) juce::jlimit ((juce::int64) 0, (juce::int64) n, punchIn - pos) : 0;
+    if ((st == State::recording || st == State::reamping) && writeFrom < n)
     {
-        const float* wet[] = { outL, outR };
-        if (wetWriter != nullptr && ! wetWriter->write (wet, n))
-            dropped.fetch_add (n, std::memory_order_relaxed);
+        const int m = n - writeFrom;
+        const float* wet[] = { outL + writeFrom, outR + writeFrom };
+        if (wetWriter != nullptr && ! wetWriter->write (wet, m))
+            dropped.fetch_add (m, std::memory_order_relaxed);
         if (st == State::recording && diWriter != nullptr)
         {
-            const float* di[] = { liveIn };
-            if (! diWriter->write (di, n))
-                dropped.fetch_add (n, std::memory_order_relaxed);
+            const float* di[] = { liveIn + writeFrom };
+            if (! diWriter->write (di, m))
+                dropped.fetch_add (m, std::memory_order_relaxed);
         }
     }
 
@@ -303,19 +334,35 @@ void StudioEngine::process (const float* liveIn, float* outL, float* outR, int n
     {
         bool anySolo = false;
         for (int t = 0; t < maxTracks; ++t)
-            anySolo = anySolo || (graph->tracks[(size_t) t] != nullptr && trackParams[(size_t) t].solo.load (std::memory_order_relaxed));
+            anySolo = anySolo || (! graph->tracks[(size_t) t].empty() && trackParams[(size_t) t].solo.load (std::memory_order_relaxed));
 
+        float* tl = scratch.getWritePointer (0);
+        float* tr = scratch.getWritePointer (1);
         for (int t = 0; t < maxTracks; ++t)
         {
-            auto& player = graph->tracks[(size_t) t];
-            if (player == nullptr || t == specialTrack)
+            auto& clips = graph->tracks[(size_t) t];
+            if (clips.empty())
                 continue;
+            // the track being recorded over is silent from the punch-in point on (reamp: all of it)
+            int playable = n;
+            if (t == specialTrack)
+                playable = st == State::recording ? writeFrom : 0;
+            juce::FloatVectorOperations::clear (tl, n);
+            juce::FloatVectorOperations::clear (tr, n);
+            for (auto& c : clips)
+            {
+                if (pos + n <= c->getStart() || pos >= c->getEnd())
+                    continue;
+                c->read (pos, scratch.getWritePointer (2), scratch.getWritePointer (3), n);
+                juce::FloatVectorOperations::add (tl, scratch.getReadPointer (2), playable);
+                juce::FloatVectorOperations::add (tr, scratch.getReadPointer (3), playable);
+            }
             const auto& p = trackParams[(size_t) t];
             const bool audible = ! p.mute.load (std::memory_order_relaxed) && (! anySolo || p.solo.load (std::memory_order_relaxed));
             float gl, gr;
             panGains (p.pan.load (std::memory_order_relaxed),
                       audible ? juce::Decibels::decibelsToGain (p.volumeDb.load (std::memory_order_relaxed), -80.0f) : 0.0f, gl, gr);
-            mixFile (*player, pos, outL, outR, n, gl, gr, lastGainL[(size_t) t], lastGainR[(size_t) t]);
+            mixBuffer (tl, tr, outL, outR, n, gl, gr, lastGainL[(size_t) t], lastGainR[(size_t) t]);
         }
 
         if (graph->backing != nullptr)

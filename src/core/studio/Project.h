@@ -13,37 +13,61 @@
 
 #include "studio/StudioEngine.h"
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 
 namespace gsp::studio
 {
 
-// One take: the files plus the sound (whole pedalboard, amp, cabinet...) it was made with.
-struct TakeInfo
+// A clip: part of one recorded take, placed on the timeline.
+//
+// The take's files sit on the timeline as they were recorded (diStart / wetStart: where
+// each file's first sample was). The clip uses the part [srcIn, srcOut) of that original
+// placement, moved by `offset`. So it plays at [srcIn + offset, srcOut + offset), and the
+// wet file sample for timeline time t is at (t - offset - wetStart).
+struct Clip
 {
-    juce::String diFile, wetFile;
-    double diStartSeconds = 0.0, wetStartSeconds = 0.0;
-    juce::var tone;      // board state when it was recorded / re-amped (void if unknown)
-    juce::String label;  // e.g. "Gravação 27/11 23:10"
+    juce::String diFile, wetFile;          // relative to the project folder
+    double diStart = 0.0, wetStart = 0.0;
+    double srcIn = 0.0, srcOut = 0.0;
+    double offset = 0.0;
+    juce::var tone;                         // the sound it was recorded / re-amped with
+    juce::String label;
+
+    double start() const noexcept { return srcIn + offset; }
+    double end() const noexcept { return srcOut + offset; }
+    double length() const noexcept { return srcOut - srcIn; }
+    bool operator== (const Clip& o) const
+    {
+        auto same = [] (double a, double b) { return std::abs (a - b) < 1.0e-9; };
+        return diFile == o.diFile && wetFile == o.wetFile && same (diStart, o.diStart) && same (wetStart, o.wetStart)
+               && same (srcIn, o.srcIn) && same (srcOut, o.srcOut) && same (offset, o.offset);
+    }
+};
+
+// A saved version of a track (before a recording over it or a re-amp).
+struct TrackVersion
+{
+    std::vector<Clip> clips;
+    juce::var tone;
+    juce::String label;
 };
 
 struct TrackInfo
 {
     juce::String name;
-    juce::String diFile, wetFile; // relative to the project folder
-    double diStartSeconds = 0.0, wetStartSeconds = 0.0; // where each file starts on the timeline
-    juce::var tone;
+    std::vector<Clip> clips;        // never overlapping, sorted by start
+    juce::var tone;                 // sound of the latest recording / re-amp
     juce::String takeLabel;
-    std::vector<TakeInfo> history; // earlier takes of this track, newest last
-
-    TakeInfo current() const { return { diFile, wetFile, diStartSeconds, wetStartSeconds, tone, takeLabel }; }
-    void setCurrent (const TakeInfo& t)
-    {
-        diFile = t.diFile; wetFile = t.wetFile; diStartSeconds = t.diStartSeconds; wetStartSeconds = t.wetStartSeconds;
-        tone = t.tone; takeLabel = t.label;
-    }
+    std::vector<TrackVersion> history; // earlier versions, newest last
     float volumeDb = 0.0f, pan = 0.0f;
     bool mute = false, solo = false;
+
+    bool hasDi() const { for (const auto& c : clips) if (c.diFile.isNotEmpty()) return true; return false; }
+    double end() const { double e = 0.0; for (const auto& c : clips) e = std::max (e, c.end()); return e; }
+    TrackVersion version() const { return { clips, tone, takeLabel }; }
+    void setVersion (const TrackVersion& v) { clips = v.clips; tone = v.tone; takeLabel = v.label; }
 };
 
 struct SessionInfo
@@ -90,6 +114,21 @@ public:
     void poll();                         // UI timer: finishes a re-amp that reached its end
 
     bool removeTrack (int track);
+
+    // ---- editing (each one can be undone)
+    bool splitClip (int track, double atSeconds);                            // cut the clip under that time in two
+    bool deleteClip (int track, int clip);
+    bool moveClip (int track, int clip, double newStartSeconds);             // the moved clip goes on top
+    bool trimClip (int track, int clip, double newStartSeconds, double newEndSeconds);
+    bool undo();
+    bool redo();
+    bool canUndo() const { return ! undoStack.empty(); }
+    bool canRedo() const { return ! redoStack.empty(); }
+    // longest stretch the clip can cover (where its sound file has audio)
+    std::pair<double, double> clipLimits (int track, int clip) const;
+    // pre-roll for recording: playback starts this long before the punch-in point
+    double preRollSeconds = 0.0;
+    static constexpr double reampTailSeconds = 3.0;
     bool useTake (int track, int historyIndex); // make an earlier take the current one (the current goes to the history)
     // the sound in use right now, stored with every new take (set by the app)
     std::function<juce::var()> toneProvider;
@@ -107,7 +146,8 @@ public:
 
 private:
     std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> makeWriter (const juce::File& f, int channels, juce::String& error);
-    std::unique_ptr<FilePlayer> makePlayer (const juce::File& f, juce::int64 start, bool realtime, double rate, int block);
+    std::unique_ptr<FilePlayer> makePlayer (const juce::File& f, juce::int64 start, bool realtime, double rate, int block,
+                                            juce::int64 windowBegin = -FilePlayer::unbounded, juce::int64 windowEnd = FilePlayer::unbounded);
     std::unique_ptr<StudioEngine::Graph> buildGraph (bool realtime, double rate, int block, int reampTrack, juce::String& error);
     void finish (StudioEngine::Finished f);
     void pushMixerTo (StudioEngine& e) const;
@@ -125,6 +165,13 @@ private:
     juce::var pendingTone;
     static juce::String takeLabelNow (const juce::String& kind);
     juce::String notice;
+
+    void pushUndo();
+    void afterEdit();
+    double fileSeconds (const juce::String& relative) const; // length, 0 if unreadable
+    void normaliseClips();                                    // fill in clip ends of old sessions
+    static void placeOnTop (std::vector<Clip>& clips, const Clip& top);
+    std::vector<std::vector<TrackInfo>> undoStack, redoStack;
 };
 
 } // namespace gsp::studio

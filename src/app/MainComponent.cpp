@@ -533,6 +533,8 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
     }
     if (key == juce::KeyPress::spaceKey)
         return studioView.togglePlay();
+    if (studioView.isVisible() && studioView.editKey (key))
+        return true;
     if (key.getTextCharacter() == 'r' || key.getTextCharacter() == 'R')
     {
         studioView.startRecording();

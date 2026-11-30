@@ -9,6 +9,8 @@
 
 #include <juce_audio_utils/juce_audio_utils.h>
 
+#include <map>
+
 namespace gsp::ui
 {
 
@@ -27,7 +29,8 @@ public:
 
 class StudioView final : public juce::Component,
                          private juce::Timer,
-                         private juce::ChangeListener
+                         private juce::ChangeListener,
+                         private juce::ScrollBar::Listener
 {
 public:
     StudioView (studio::StudioEngine&, studio::Project&, juce::PropertiesFile&);
@@ -36,6 +39,13 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+
+    // editing keys (S, Delete, Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y, +, -); true if used
+    bool editKey (const juce::KeyPress&);
 
     void openInitialProject();   // last project, or a new "Projeto 1"
     void refresh();              // tracks/takes changed
@@ -50,6 +60,23 @@ public:
 private:
     void timerCallback() override;
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
+    void scrollBarMoved (juce::ScrollBar*, double newRangeStart) override;
+
+    // ---- editing
+    struct Hit { int track = -1, clip = -1; enum Part { none, body, left, right } part = none; };
+    Hit hitTest (juce::Point<int>) const;
+    juce::AudioThumbnail* thumbFor (const juce::String& wetFile);
+    void splitAtPlayhead();
+    void deleteSelected();
+    void doUndo (bool redo);
+    void showClipMenu (int track, int clip, double atSeconds);
+    void selectClipAt (int track, double startSeconds);
+    void setZoom (double newZoom, double anchorSeconds);
+    void updateScrollBar();
+    void updateEditButtons();
+    int editTrack() const;   // track for "cut at the playhead": selected clip's track, else armed
+    // where a clip is drawn while it is being dragged
+    std::pair<double, double> shownRange (int track, int clip) const;
 
     juce::File projectsRoot() const;
     void refreshProjectList();
@@ -66,7 +93,8 @@ private:
 
     juce::Rectangle<int> lanesArea() const;  // waveform area of all lanes (with ruler on top)
     juce::Rectangle<int> laneRect (int i) const;
-    double viewSeconds() const;
+    double viewSeconds() const;    // whole timeline (scroll range)
+    double visibleSeconds() const; // shown at this zoom
     float timeToX (double seconds) const;
     double xToTime (float x) const;
 
@@ -95,10 +123,25 @@ private:
 
     juce::OwnedArray<TrackHeader> headers;
     juce::AudioThumbnailCache thumbCache { 32 };
-    juce::OwnedArray<juce::AudioThumbnail> thumbs;
+    std::map<juce::String, std::unique_ptr<juce::AudioThumbnail>> thumbs; // one per sound file
     std::unique_ptr<juce::AudioThumbnail> refThumb;
     juce::Label noticeLabel;
     std::unique_ptr<juce::FileChooser> chooser;
+
+    // edit bar
+    juce::TextButton splitButton { "Cortar (S)" }, deleteButton { "Apagar trecho" }, undoButton { "Desfazer" }, redoButton { "Refazer" };
+    juce::Label preRollLabel { {}, juce::String::fromUTF8 ("Pré-roll") };
+    juce::ComboBox preRollBox;
+    juce::TextButton zoomOut { "-" }, zoomIn { "+" }, zoomFit { "Tudo" };
+    juce::Label editHint;
+    juce::ScrollBar hScroll { false };
+    juce::Rectangle<int> editBar;
+
+    int selTrack = -1, selClip = -1;
+    Hit drag;
+    bool dragging = false;
+    double dragAnchorSeconds = 0.0, dragDelta = 0.0;  // move: offset, trims: new edge time
+    double zoom = 1.0, viewStart = 0.0;
 
     int armed = -1;          // track to record over (-1: a new track)
     bool needsRefresh = false;

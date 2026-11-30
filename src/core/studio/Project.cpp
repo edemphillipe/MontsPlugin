@@ -6,21 +6,86 @@ namespace gsp::studio
 {
 
 // ================================================================ SessionInfo
+namespace
+{
+juce::var clipToVar (const Clip& c)
+{
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("di", c.diFile);
+    o->setProperty ("wet", c.wetFile);
+    o->setProperty ("diStart", c.diStart);
+    o->setProperty ("wetStart", c.wetStart);
+    o->setProperty ("in", c.srcIn);
+    o->setProperty ("out", c.srcOut);
+    o->setProperty ("offset", c.offset);
+    o->setProperty ("tone", c.tone);
+    o->setProperty ("label", c.label);
+    return juce::var (o);
+}
+
+Clip clipFromVar (const juce::var& v)
+{
+    Clip c;
+    c.diFile = v.getProperty ("di", {}).toString();
+    c.wetFile = v.getProperty ("wet", {}).toString();
+    c.diStart = (double) v.getProperty ("diStart", 0.0);
+    c.wetStart = (double) v.getProperty ("wetStart", c.diStart);
+    c.srcIn = (double) v.getProperty ("in", c.wetStart);
+    c.srcOut = (double) v.getProperty ("out", -1.0);
+    c.offset = (double) v.getProperty ("offset", 0.0);
+    c.tone = v.getProperty ("tone", {});
+    c.label = v.getProperty ("label", {}).toString();
+    return c;
+}
+
+juce::var clipsToVar (const std::vector<Clip>& clips)
+{
+    juce::Array<juce::var> list;
+    for (const auto& c : clips)
+        list.add (clipToVar (c));
+    return list;
+}
+
+// version 1 sessions: one file pair per track / per history entry. The clip end is
+// filled in by Project::normaliseClips() (it needs the file length).
+std::vector<Clip> clipsFromVar (const juce::var& o, const juce::var& tone, const juce::String& label)
+{
+    std::vector<Clip> clips;
+    if (auto* list = o.getProperty ("clips", {}).getArray())
+    {
+        for (const auto& c : *list)
+            clips.push_back (clipFromVar (c));
+        return clips;
+    }
+    const auto wet = o.getProperty ("wet", {}).toString();
+    if (wet.isEmpty())
+        return clips;
+    Clip c;
+    c.diFile = o.getProperty ("di", {}).toString();
+    c.wetFile = wet;
+    c.diStart = (double) o.getProperty ("diStart", 0.0);
+    c.wetStart = (double) o.getProperty ("wetStart", c.diStart);
+    c.srcIn = c.wetStart;
+    c.srcOut = -1.0;
+    c.tone = tone;
+    c.label = label;
+    clips.push_back (c);
+    return clips;
+}
+} // namespace
+
 juce::var SessionInfo::toVar() const
 {
     auto* root = new juce::DynamicObject();
     root->setProperty ("format", "guitar-studio-pro-session");
-    root->setProperty ("version", 1);
+    root->setProperty ("version", 2);
     root->setProperty ("nextTake", nextTake);
     juce::Array<juce::var> list;
     for (const auto& t : tracks)
     {
         auto* o = new juce::DynamicObject();
         o->setProperty ("name", t.name);
-        o->setProperty ("di", t.diFile);
-        o->setProperty ("wet", t.wetFile);
-        o->setProperty ("diStart", t.diStartSeconds);
-        o->setProperty ("wetStart", t.wetStartSeconds);
+        o->setProperty ("clips", clipsToVar (t.clips));
         o->setProperty ("volume", t.volumeDb);
         o->setProperty ("pan", t.pan);
         o->setProperty ("mute", t.mute);
@@ -31,10 +96,7 @@ juce::var SessionInfo::toVar() const
         for (const auto& h : t.history)
         {
             auto* ho = new juce::DynamicObject();
-            ho->setProperty ("di", h.diFile);
-            ho->setProperty ("wet", h.wetFile);
-            ho->setProperty ("diStart", h.diStartSeconds);
-            ho->setProperty ("wetStart", h.wetStartSeconds);
+            ho->setProperty ("clips", clipsToVar (h.clips));
             ho->setProperty ("tone", h.tone);
             ho->setProperty ("label", h.label);
             hist.add (juce::var (ho));
@@ -66,26 +128,20 @@ SessionInfo SessionInfo::fromVar (const juce::var& v)
                 break;
             TrackInfo t;
             t.name = o.getProperty ("name", "Faixa").toString();
-            t.diFile = o.getProperty ("di", {}).toString();
-            t.wetFile = o.getProperty ("wet", {}).toString();
-            t.diStartSeconds = (double) o.getProperty ("diStart", 0.0);
-            t.wetStartSeconds = (double) o.getProperty ("wetStart", t.diStartSeconds);
             t.volumeDb = juce::jlimit (-80.0f, 12.0f, (float) (double) o.getProperty ("volume", 0.0));
             t.pan = juce::jlimit (-1.0f, 1.0f, (float) (double) o.getProperty ("pan", 0.0));
             t.mute = (bool) o.getProperty ("mute", false);
             t.solo = (bool) o.getProperty ("solo", false);
             t.tone = o.getProperty ("tone", {});
             t.takeLabel = o.getProperty ("label", {}).toString();
+            t.clips = clipsFromVar (o, t.tone, t.takeLabel);
             if (auto* hist = o.getProperty ("history", {}).getArray())
                 for (const auto& h : *hist)
                 {
-                    TakeInfo k;
-                    k.diFile = h.getProperty ("di", {}).toString();
-                    k.wetFile = h.getProperty ("wet", {}).toString();
-                    k.diStartSeconds = (double) h.getProperty ("diStart", 0.0);
-                    k.wetStartSeconds = (double) h.getProperty ("wetStart", k.diStartSeconds);
+                    TrackVersion k;
                     k.tone = h.getProperty ("tone", {});
                     k.label = h.getProperty ("label", {}).toString();
+                    k.clips = clipsFromVar (h, k.tone, k.label);
                     t.history.push_back (k);
                 }
             s.tracks.push_back (t);
@@ -203,6 +259,9 @@ bool Project::open (const juce::File& dir, juce::String& error)
     }
     folder = dir;
     info = loaded;
+    undoStack.clear();
+    redoStack.clear();
+    normaliseClips();
     pushMixer();
     juce::String warn;
     rebuild (warn);
@@ -249,27 +308,59 @@ void Project::pushMixer()
     engine.clickOn = info.clickOn;
 }
 
-std::unique_ptr<FilePlayer> Project::makePlayer (const juce::File& f, juce::int64 start, bool rt, double rate, int block)
+std::unique_ptr<FilePlayer> Project::makePlayer (const juce::File& f, juce::int64 start, bool rt, double rate, int block,
+                                                 juce::int64 windowBegin, juce::int64 windowEnd)
 {
     if (! f.existsAsFile())
         return nullptr;
     std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (f));
     if (reader == nullptr || reader->lengthInSamples <= 0)
         return nullptr;
-    return std::make_unique<FilePlayer> (std::move (reader), rate, block, rt ? &io : nullptr, start);
+    return std::make_unique<FilePlayer> (std::move (reader), rate, block, rt ? &io : nullptr, start, windowBegin, windowEnd);
+}
+
+double Project::fileSeconds (const juce::String& relative) const
+{
+    std::unique_ptr<juce::AudioFormatReader> r (const_cast<juce::AudioFormatManager&> (formats).createReaderFor (fileFor (relative)));
+    return r != nullptr && r->sampleRate > 0.0 ? (double) r->lengthInSamples / r->sampleRate : 0.0;
+}
+
+void Project::normaliseClips()
+{
+    auto fix = [this] (std::vector<Clip>& clips)
+    {
+        for (auto& c : clips)
+            if (c.srcOut < c.srcIn)
+                c.srcOut = c.wetStart + fileSeconds (c.wetFile);
+        clips.erase (std::remove_if (clips.begin(), clips.end(), [] (const Clip& c) { return c.length() <= 0.0; }), clips.end());
+        std::sort (clips.begin(), clips.end(), [] (const Clip& a, const Clip& b) { return a.start() < b.start(); });
+    };
+    for (auto& t : info.tracks)
+    {
+        fix (t.clips);
+        for (auto& h : t.history)
+            fix (h.clips);
+    }
 }
 
 std::unique_ptr<StudioEngine::Graph> Project::buildGraph (bool rt, double rate, int block, int reampTrack, juce::String& error)
 {
     auto g = std::make_unique<StudioEngine::Graph>();
     juce::StringArray missing;
+    auto samples = [rate] (double seconds) { return (juce::int64) std::llround (seconds * rate); };
     for (size_t i = 0; i < info.tracks.size() && i < (size_t) maxTracks; ++i)
     {
         const auto& t = info.tracks[i];
-        if (t.wetFile.isEmpty())
-            continue;
-        g->tracks[i] = makePlayer (fileFor (t.wetFile), (juce::int64) std::llround (t.wetStartSeconds * rate), rt, rate, block);
-        if (g->tracks[i] == nullptr)
+        bool bad = false;
+        for (const auto& c : t.clips)
+        {
+            auto p = makePlayer (fileFor (c.wetFile), samples (c.wetStart + c.offset), rt, rate, block, samples (c.start()), samples (c.end()));
+            if (p != nullptr)
+                g->tracks[i].push_back (std::move (p));
+            else
+                bad = true;
+        }
+        if (bad)
             missing.add (t.name);
     }
     if (info.backingFile.isNotEmpty())
@@ -281,7 +372,10 @@ std::unique_ptr<StudioEngine::Graph> Project::buildGraph (bool rt, double rate, 
     if (reampTrack >= 0 && reampTrack < (int) info.tracks.size())
     {
         const auto& t = info.tracks[(size_t) reampTrack];
-        g->reampSource = makePlayer (fileFor (t.diFile), (juce::int64) std::llround (t.diStartSeconds * rate), rt, rate, block);
+        for (const auto& c : t.clips)
+            if (c.diFile.isNotEmpty())
+                if (auto p = makePlayer (fileFor (c.diFile), samples (c.diStart + c.offset), rt, rate, block, samples (c.start()), samples (c.end())))
+                    g->reampSources.push_back (std::move (p));
     }
     if (! missing.isEmpty())
         error = juce::String::fromUTF8 ("Arquivo não encontrado ou ilegível: ") + missing.joinIntoString (", ");
@@ -294,8 +388,8 @@ juce::int64 lengthOf (const StudioEngine::Graph& g)
 {
     juce::int64 len = 0;
     for (const auto& t : g.tracks)
-        if (t != nullptr)
-            len = juce::jmax (len, t->getEnd());
+        for (const auto& c : t)
+            len = juce::jmax (len, c->getEnd());
     if (len == 0 && g.backing != nullptr)
         len = g.backing->getEnd();
     return len;
@@ -382,7 +476,12 @@ bool Project::record (int track, juce::String& error)
     ++info.nextTake;
     pendingTone = toneProvider ? toneProvider() : juce::var();
     save();
-    engine.record (std::move (di), std::move (wet), track);
+    // pre-roll: play a little before the punch-in point so you can come in on time
+    const auto punch = engine.getPosition();
+    const auto preRoll = (juce::int64) std::llround (juce::jmax (0.0, preRollSeconds) * engine.getSampleRate());
+    if (preRoll > 0)
+        engine.seek (juce::jmax ((juce::int64) 0, punch - preRoll));
+    engine.record (std::move (di), std::move (wet), track, punch);
     return true;
 }
 
@@ -396,21 +495,27 @@ bool Project::reamp (int track, juce::String& error)
     if (engine.getState() != StudioEngine::State::stopped)
         stop();
     const auto& t = info.tracks[(size_t) track];
-    if (t.diFile.isEmpty() || ! fileFor (t.diFile).existsAsFile())
+    if (! t.hasDi())
     {
         error = juce::String::fromUTF8 ("Esta faixa não tem a gravação limpa (DI), então não dá para fazer reamp.");
         return false;
     }
     auto g = buildGraph (realtime, engine.getSampleRate(), engine.getMaxBlock(), track, error);
-    if (g->reampSource == nullptr)
+    if (g->reampSources.empty())
     {
         error = juce::String::fromUTF8 ("Não foi possível ler a gravação limpa (DI) desta faixa.");
         return false;
     }
     error.clear(); // a missing file on another track does not stop a re-amp
-    const auto from = juce::jmax ((juce::int64) 0, g->reampSource->getStart());
+    juce::int64 from = std::numeric_limits<juce::int64>::max(), last = 0;
+    for (const auto& c : g->reampSources)
+    {
+        from = juce::jmin (from, c->getStart());
+        last = juce::jmax (last, c->getEnd());
+    }
+    from = juce::jmax ((juce::int64) 0, from);
     // keep playing a little after the DI ends so delay and reverb tails are recorded
-    const auto end = g->reampSource->getEnd() + (juce::int64) (engine.getSampleRate() * 3.0);
+    const auto end = last + (juce::int64) (engine.getSampleRate() * reampTailSeconds);
     graphLength = lengthOf (*g);
     engine.setGraph (std::move (g));
     engine.seek (from);
@@ -470,31 +575,56 @@ void Project::finish (StudioEngine::Finished f)
     {
         // what was played at timeline position p reaches the input `latency` samples later
         const double start = (double) (f.startPosition - latency) / rate;
-        TakeInfo take { pendingDi, pendingWet, start, start, pendingTone, takeLabelNow (juce::String::fromUTF8 ("Gravação")) };
+        Clip clip;
+        clip.diFile = pendingDi;
+        clip.wetFile = pendingWet;
+        clip.diStart = clip.wetStart = clip.srcIn = start;
+        clip.srcOut = start + (double) recorded / rate;
+        clip.tone = pendingTone;
+        clip.label = takeLabelNow (juce::String::fromUTF8 ("Gravação"));
+        pushUndo();
         if (f.track >= 0 && f.track < (int) info.tracks.size())
         {
+            // punch-in: only the recorded stretch is replaced; the version before stays in Takes
             auto& t = info.tracks[(size_t) f.track];
-            if (t.wetFile.isNotEmpty())
-                t.history.push_back (t.current()); // the take you recorded over stays available
-            t.setCurrent (take);
+            if (! t.clips.empty())
+                t.history.push_back (t.version());
+            placeOnTop (t.clips, clip);
+            t.tone = clip.tone;
+            t.takeLabel = clip.label;
         }
         else
         {
             TrackInfo t;
             t.name = "Faixa " + juce::String ((int) info.tracks.size() + 1);
-            t.setCurrent (take);
+            t.clips.push_back (clip);
+            t.tone = clip.tone;
+            t.takeLabel = clip.label;
             info.tracks.push_back (t);
         }
         notice = "Gravado: " + juce::String ((double) recorded / rate, 1) + " s.";
     }
     else if (f.track >= 0 && f.track < (int) info.tracks.size())
     {
+        pushUndo();
         auto& t = info.tracks[(size_t) f.track];
-        t.history.push_back (t.current()); // the sound before the re-amp stays available
-        t.wetFile = pendingWet;
-        t.wetStartSeconds = (double) f.startPosition / rate; // re-amp output is aligned with the timeline
+        t.history.push_back (t.version()); // the sound before the re-amp stays available
+        // every clip now plays the re-amped file, which is aligned with the timeline;
+        // clips are stretched over their delay / reverb tail where there is room
+        const double reampStart = (double) f.startPosition / rate;
+        const auto label = takeLabelNow ("Reamp");
+        for (size_t k = 0; k < t.clips.size(); ++k)
+        {
+            auto& c = t.clips[k];
+            const double nextStart = k + 1 < t.clips.size() ? t.clips[k + 1].start() : c.end() + reampTailSeconds;
+            c.srcOut += juce::jmax (0.0, juce::jmin (reampTailSeconds, nextStart - c.end()));
+            c.wetFile = pendingWet;
+            c.wetStart = reampStart - c.offset;
+            c.tone = pendingTone;
+            c.label = label;
+        }
         t.tone = pendingTone;
-        t.takeLabel = takeLabelNow ("Reamp");
+        t.takeLabel = label;
         notice = juce::String::fromUTF8 ("Reamp concluído na ") + t.name + ".";
     }
     if (dropped > 0)
@@ -526,10 +656,11 @@ bool Project::useTake (int track, int historyIndex)
     if (historyIndex < 0 || historyIndex >= (int) t.history.size())
         return false;
     stop();
+    pushUndo();
     const auto chosen = t.history[(size_t) historyIndex];
     t.history.erase (t.history.begin() + historyIndex);
-    t.history.push_back (t.current());
-    t.setCurrent (chosen);
+    t.history.push_back (t.version());
+    t.setVersion (chosen);
     save();
     juce::String err;
     rebuild (err);
@@ -538,11 +669,170 @@ bool Project::useTake (int track, int historyIndex)
     return true;
 }
 
+// ---------------------------------------------------------------- editing
+void Project::pushUndo()
+{
+    undoStack.push_back (info.tracks);
+    if (undoStack.size() > 100)
+        undoStack.erase (undoStack.begin());
+    redoStack.clear();
+}
+
+void Project::afterEdit()
+{
+    save();
+    pushMixer();
+    juce::String err;
+    rebuild (err);
+    if (onChanged)
+        onChanged();
+}
+
+bool Project::undo()
+{
+    if (undoStack.empty())
+        return false;
+    stop();
+    redoStack.push_back (info.tracks);
+    info.tracks = undoStack.back();
+    undoStack.pop_back();
+    afterEdit();
+    return true;
+}
+
+bool Project::redo()
+{
+    if (redoStack.empty())
+        return false;
+    stop();
+    undoStack.push_back (info.tracks);
+    info.tracks = redoStack.back();
+    redoStack.pop_back();
+    afterEdit();
+    return true;
+}
+
+void Project::placeOnTop (std::vector<Clip>& clips, const Clip& top)
+{
+    // whatever was under the new clip is cut away (split in two if it covered both sides)
+    std::vector<Clip> result;
+    for (const auto& c : clips)
+    {
+        if (c.end() <= top.start() || c.start() >= top.end())
+        {
+            result.push_back (c);
+            continue;
+        }
+        if (c.start() < top.start())
+        {
+            auto left = c;
+            left.srcOut = top.start() - c.offset;
+            result.push_back (left);
+        }
+        if (c.end() > top.end())
+        {
+            auto right = c;
+            right.srcIn = top.end() - c.offset;
+            result.push_back (right);
+        }
+    }
+    result.push_back (top);
+    result.erase (std::remove_if (result.begin(), result.end(), [] (const Clip& c) { return c.length() < 1.0e-4; }), result.end());
+    std::sort (result.begin(), result.end(), [] (const Clip& a, const Clip& b) { return a.start() < b.start(); });
+    clips = std::move (result);
+}
+
+std::pair<double, double> Project::clipLimits (int track, int clip) const
+{
+    if (track < 0 || track >= (int) info.tracks.size() || clip < 0 || clip >= (int) info.tracks[(size_t) track].clips.size())
+        return { 0.0, 0.0 };
+    const auto& c = info.tracks[(size_t) track].clips[(size_t) clip];
+    const double lo = c.wetStart + c.offset, hi = lo + fileSeconds (c.wetFile);
+    return { juce::jmax (0.0, lo), hi };
+}
+
+bool Project::splitClip (int track, double at)
+{
+    if (track < 0 || track >= (int) info.tracks.size())
+        return false;
+    auto& clips = info.tracks[(size_t) track].clips;
+    for (size_t k = 0; k < clips.size(); ++k)
+    {
+        const auto& c = clips[k];
+        if (at <= c.start() + 0.005 || at >= c.end() - 0.005)
+            continue;
+        stop();
+        pushUndo();
+        auto left = clips[k], right = clips[k];
+        left.srcOut = at - left.offset;
+        right.srcIn = at - right.offset;
+        clips[k] = left;
+        clips.insert (clips.begin() + (long) k + 1, right);
+        afterEdit();
+        return true;
+    }
+    return false;
+}
+
+bool Project::deleteClip (int track, int clip)
+{
+    if (track < 0 || track >= (int) info.tracks.size() || clip < 0 || clip >= (int) info.tracks[(size_t) track].clips.size())
+        return false;
+    stop();
+    pushUndo();
+    auto& clips = info.tracks[(size_t) track].clips;
+    clips.erase (clips.begin() + clip); // the audio files stay in Takes
+    afterEdit();
+    return true;
+}
+
+bool Project::moveClip (int track, int clip, double newStart)
+{
+    if (track < 0 || track >= (int) info.tracks.size() || clip < 0 || clip >= (int) info.tracks[(size_t) track].clips.size())
+        return false;
+    auto& clips = info.tracks[(size_t) track].clips;
+    auto moved = clips[(size_t) clip];
+    newStart = juce::jmax (0.0, newStart);
+    if (std::abs (newStart - moved.start()) < 1.0e-6)
+        return false;
+    stop();
+    pushUndo();
+    moved.offset += newStart - moved.start();
+    clips.erase (clips.begin() + clip);
+    placeOnTop (clips, moved);
+    afterEdit();
+    return true;
+}
+
+bool Project::trimClip (int track, int clip, double newStart, double newEnd)
+{
+    if (track < 0 || track >= (int) info.tracks.size() || clip < 0 || clip >= (int) info.tracks[(size_t) track].clips.size())
+        return false;
+    const auto [lo, hi] = clipLimits (track, clip);
+    newStart = juce::jlimit (lo, hi, newStart);
+    newEnd = juce::jlimit (lo, hi, newEnd);
+    if (newEnd - newStart < 0.01)
+        return false;
+    auto& clips = info.tracks[(size_t) track].clips;
+    auto c = clips[(size_t) clip];
+    if (std::abs (newStart - c.start()) < 1.0e-6 && std::abs (newEnd - c.end()) < 1.0e-6)
+        return false;
+    stop();
+    pushUndo();
+    c.srcIn = newStart - c.offset;
+    c.srcOut = newEnd - c.offset;
+    clips.erase (clips.begin() + clip);
+    placeOnTop (clips, c); // growing over a neighbour covers it
+    afterEdit();
+    return true;
+}
+
 bool Project::removeTrack (int track)
 {
     if (track < 0 || track >= (int) info.tracks.size())
         return false;
     stop();
+    pushUndo();
     info.tracks.erase (info.tracks.begin() + track); // the takes stay on disk
     save();
     pushMixer();

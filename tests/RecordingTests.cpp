@@ -95,13 +95,13 @@ void testRecordAndPlayBack()
     project.stop();
     CHECK (project.session().tracks.size() == 1, "tracks %d", (int) project.session().tracks.size());
     const auto& t = project.session().tracks[0];
-    CHECK (std::abs (t.diStartSeconds * fs + 100.0) < 0.01, "start %.3f samples", t.diStartSeconds * fs);
+    CHECK (std::abs (t.clips[0].diStart * fs + 100.0) < 0.01, "start %.3f samples", t.clips[0].diStart * fs);
     CHECK (engine.droppedSamples() == 0, "dropped %lld", (long long) engine.droppedSamples());
 
     // the files: DI = the raw input, processed = the chain output
-    const auto di = readChannel (project.fileFor (t.diFile), 0);
-    const auto wetL = readChannel (project.fileFor (t.wetFile), 0);
-    const auto wetR = readChannel (project.fileFor (t.wetFile), 1);
+    const auto di = readChannel (project.fileFor (t.clips[0].diFile), 0);
+    const auto wetL = readChannel (project.fileFor (t.clips[0].wetFile), 0);
+    const auto wetR = readChannel (project.fileFor (t.clips[0].wetFile), 1);
     CHECK (di.size() == (size_t) fs && wetL.size() == (size_t) fs, "lengths %d %d", (int) di.size(), (int) wetL.size());
     CHECK (argmaxAbs (di) == 1000 && std::abs (di[1000] - 1.0f) < 1.0e-5f, "DI peak at %d = %g", argmaxAbs (di), di.empty() ? 0.0 : (double) di[1000]);
     CHECK (std::abs (wetL[1000] - 0.5f) < 1.0e-5f && std::abs (wetR[1000] - 0.5f) < 1.0e-5f, "wet %g %g", (double) wetL[1000], (double) wetR[1000]);
@@ -123,7 +123,7 @@ void testRecordAndPlayBack()
     engine2.prepare (fs, block);
     Project again (engine2, false);
     CHECK (again.open (project.getFolder(), err), "%s", err.toRawUTF8());
-    CHECK (again.session().tracks.size() == 1 && again.session().tracks[0].wetFile == t.wetFile, "reopened");
+    CHECK (again.session().tracks.size() == 1 && again.session().tracks[0].clips == t.clips, "reopened");
 }
 
 void testOverdubAndMixer()
@@ -182,13 +182,13 @@ void testOverdubAndMixer()
     tr[1].mute = false;
 
     // record over track 1: during the take, the old take is silent; afterwards the new one plays
-    const auto oldWet = tr[0].wetFile;
+    const auto oldWet = tr[0].clips[0].wetFile;
     project.seek (0);
     project.record (0, err);
     const auto [overL, overR] = runEngine (engine, chain, impulseAt (8000, 5000));
     project.stop();
     CHECK (std::abs (overL[1000]) < 1.0e-6f, "old take audible while replacing it: %g", (double) overL[1000]);
-    CHECK (project.session().tracks.size() == 2 && project.session().tracks[0].wetFile != oldWet, "replaced");
+    CHECK (project.session().tracks.size() == 2 && project.session().tracks[0].clips.back().wetFile != oldWet, "replaced");
     CHECK (project.fileFor (oldWet).existsAsFile(), "old take kept on disk");
     {
         tr[0].volumeDb = 0.0f;
@@ -207,7 +207,7 @@ void testOverdubAndMixer()
     CHECK (std::abs (peak - 0.5f) < 1.0e-4f, "peak %g", (double) peak);
 
     // remove a track: the other one stays, the files stay
-    const auto removedWet = tr[1].wetFile;
+    const auto removedWet = tr[1].clips[0].wetFile;
     CHECK (project.removeTrack (1) && project.session().tracks.size() == 1, "remove");
     CHECK (project.fileFor (removedWet).existsAsFile(), "removed track's take kept on disk");
 }
@@ -246,14 +246,14 @@ void testReamp()
     project.poll();
     CHECK (engine.getState() == StudioEngine::State::stopped && blocks < 5000, "re-amp stops by itself after the DI + 3 s (%d blocks)", blocks);
     const auto& t = project.session().tracks[0];
-    CHECK (t.wetFile.contains ("reamp"), "track now uses the re-amped take: %s", t.wetFile.toRawUTF8());
+    CHECK (t.clips[0].wetFile.contains ("reamp"), "track now uses the re-amped take: %s", t.clips[0].wetFile.toRawUTF8());
 
     // a re-amp stopped half way is thrown away: the track keeps the finished re-amp
-    const auto keptWet = t.wetFile;
+    const auto keptWet = t.clips[0].wetFile;
     CHECK (project.reamp (0, err), "%s", err.toRawUTF8());
     runEngine (engine, chain, std::vector<float> (4096, 0.0f));
     project.stop();
-    CHECK (project.session().tracks[0].wetFile == keptWet, "cancelled re-amp replaced the track");
+    CHECK (project.session().tracks[0].clips[0].wetFile == keptWet, "cancelled re-amp replaced the track");
 
     GainChain silent;
     silent.left = silent.right = 0.0f;
@@ -364,10 +364,15 @@ void testSessionJson()
     gsp::studio::SessionInfo s;
     gsp::studio::TrackInfo t;
     t.name = "Solo";
-    t.diFile = "Takes/Take001_DI.wav";
-    t.wetFile = "Takes/Take002_reamp.wav";
-    t.diStartSeconds = -0.002;
-    t.wetStartSeconds = 0.0;
+    gsp::studio::Clip c;
+    c.diFile = "Takes/Take001_DI.wav";
+    c.wetFile = "Takes/Take002_reamp.wav";
+    c.diStart = -0.002;
+    c.wetStart = 0.0;
+    c.srcIn = 0.5;
+    c.srcOut = 2.25;
+    c.offset = 1.0;
+    t.clips.push_back (c);
     t.volumeDb = -3.5f;
     t.pan = 0.25f;
     t.solo = true;
@@ -376,8 +381,8 @@ void testSessionJson()
     s.clickOn = true;
     s.nextTake = 7;
     const auto back = gsp::studio::SessionInfo::fromVar (juce::JSON::parse (juce::JSON::toString (s.toVar())));
-    CHECK (back.tracks.size() == 1 && back.tracks[0].name == "Solo" && back.tracks[0].wetFile == t.wetFile
-               && std::abs (back.tracks[0].diStartSeconds + 0.002) < 1e-9 && std::abs (back.tracks[0].volumeDb + 3.5f) < 1e-6f
+    CHECK (back.tracks.size() == 1 && back.tracks[0].name == "Solo" && back.tracks[0].clips == t.clips
+               && std::abs (back.tracks[0].clips[0].diStart + 0.002) < 1e-9 && std::abs (back.tracks[0].volumeDb + 3.5f) < 1e-6f
                && back.tracks[0].solo && ! back.tracks[0].mute && back.backingFile == "/musica.mp3" && back.clickOn && back.nextTake == 7,
            "round trip");
 }
@@ -460,6 +465,17 @@ std::pair<int, float> playPeak (StudioEngine& engine, Project& project, int leng
     return { at, l[(size_t) at] };
 }
 
+std::vector<float> playPeak2 (StudioEngine& engine, Project& project, int length)
+{
+    GainChain silent;
+    silent.left = silent.right = 0.0f;
+    project.seek (0);
+    project.play();
+    auto [l, r] = runEngine (engine, silent, std::vector<float> ((size_t) length, 0.0f));
+    project.stop();
+    return l;
+}
+
 void testTakesAndTone()
 {
     StudioEngine engine;
@@ -501,7 +517,7 @@ void testTakesAndTone()
         CHECK (t.history.size() == 1 && t.history[0].tone["name"].toString() == "Clean", "first take in history");
         CHECK (t.tone["name"].toString() == "Lead", "current take has the new tone");
         if (t.history.size() == 1)
-            CHECK (project.fileFor (t.history[0].wetFile).existsAsFile() && project.fileFor (t.history[0].diFile).existsAsFile(), "old files kept");
+            CHECK (project.fileFor (t.history[0].clips[0].wetFile).existsAsFile() && project.fileFor (t.history[0].clips[0].diFile).existsAsFile(), "old files kept");
     }
     auto [at2, v2] = playPeak (engine, project, 10000);
     CHECK (at2 == 3000 && std::abs (v2 - 0.25f) < 1.0e-4f, "plays take 2: %d %g", at2, (double) v2);
@@ -539,10 +555,170 @@ void testTakesAndTone()
         const auto& t = project.session().tracks[0];
         CHECK (t.tone["name"].toString() == "Clean" && t.history.size() == 2, "reopened: %d takes", (int) t.history.size());
         if (t.history.size() == 2)
-            CHECK (t.history[0].tone["name"].toString() == "Lead" && t.history[1].wetFile.contains ("reamp"), "history order");
+            CHECK (t.history[0].tone["name"].toString() == "Lead" && t.history[1].clips[0].wetFile.contains ("reamp"), "history order");
     }
     auto [at1b, v1b] = playPeak (engine, project, 10000);
     CHECK (at1b == 1000, "reopened plays take 1 (%d)", at1b);
+}
+
+// sample positions where the left channel has a click (above 0.1)
+std::vector<int> clicks (const std::vector<float>& l)
+{
+    std::vector<int> at;
+    for (int i = 0; i < (int) l.size(); ++i)
+        if (std::abs (l[(size_t) i]) > 0.1f && (at.empty() || i - at.back() > 50))
+            at.push_back (i);
+    return at;
+}
+
+std::string str (const std::vector<int>& v)
+{
+    std::string s;
+    for (int x : v) s += std::to_string (x) + " ";
+    return s;
+}
+
+std::vector<float> clicksAt (int n, std::initializer_list<int> at)
+{
+    std::vector<float> x ((size_t) n, 0.0f);
+    for (int a : at) x[(size_t) a] = 1.0f;
+    return x;
+}
+
+void testClipEditing()
+{
+    StudioEngine engine;
+    engine.prepare (fs, block);
+    Project project (engine, false);
+    juce::String err;
+    project.open (freshFolder ("gsp_rec_edit"), err);
+    GainChain chain;
+    project.record (-1, err);
+    runEngine (engine, chain, clicksAt (8000, { 1000, 3000, 5000, 7000 }));
+    project.stop();
+    auto play = [&] (int n = 12000) { return clicks (playPeak2 (engine, project, n)); };
+    auto clipsOf = [&]() -> const std::vector<gsp::studio::Clip>& { return project.session().tracks[0].clips; };
+    const double S = 1.0 / fs; // one sample in seconds
+
+    CHECK (str (play()) == "1000 3000 5000 7000 ", "recorded: %s", str (play()).c_str());
+    CHECK (project.splitClip (0, 4000 * S) && clipsOf().size() == 2, "split");
+    CHECK (str (play()) == "1000 3000 5000 7000 ", "split plays the same: %s", str (play()).c_str());
+
+    CHECK (project.moveClip (0, 1, 6000 * S), "move");
+    CHECK (str (play()) == "1000 3000 7000 9000 ", "second half moved by 2000: %s", str (play()).c_str());
+
+    CHECK (project.trimClip (0, 0, 2000 * S, 4000 * S), "trim");
+    CHECK (str (play()) == "3000 7000 9000 ", "first clip trimmed: %s", str (play()).c_str());
+    const auto [lo, hi] = project.clipLimits (0, 0);
+    CHECK (std::abs (lo) < 1e-9 && std::abs (hi * fs - 8000.0) < 1.0, "a clip can grow back to its whole take: %g..%g", lo * fs, hi * fs);
+
+    CHECK (project.deleteClip (0, 1), "delete");
+    CHECK (str (play()) == "3000 ", "deleted: %s", str (play()).c_str());
+
+    CHECK (project.undo() && project.undo() && str (play()) == "1000 3000 7000 9000 ", "undo twice: %s", str (play()).c_str());
+    CHECK (project.redo() && str (play()) == "3000 7000 9000 ", "redo: %s", str (play()).c_str());
+    CHECK (project.undo(), "undo the redo");
+
+    // moving a clip over another one puts it on top: the one below is cut where they overlap
+    CHECK (project.moveClip (0, 1, 2000 * S), "move over");
+    CHECK (clipsOf().size() == 2 && std::abs (clipsOf()[0].end() * fs - 2000.0) < 0.5, "clip below cut at 2000 (%g)", clipsOf()[0].end() * fs);
+    CHECK (str (play()) == "1000 3000 5000 ", "on top: %s", str (play()).c_str());
+
+    // reopening keeps every edit
+    const auto folder = project.getFolder();
+    project.close();
+    CHECK (project.open (folder, err), "%s", err.toRawUTF8());
+    CHECK (project.session().tracks.size() == 1 && project.session().tracks[0].clips.size() == 2 && str (play()) == "1000 3000 5000 ", "reopened: %s", str (play()).c_str());
+    CHECK (! project.canUndo(), "undo history starts fresh after opening");
+}
+
+void testPunchIn()
+{
+    StudioEngine engine;
+    engine.prepare (fs, block);
+    Project project (engine, false);
+    juce::String err;
+    project.open (freshFolder ("gsp_rec_punch"), err);
+    project.setLatencySamples (40);
+    GainChain chain;
+    project.record (-1, err);
+    runEngine (engine, chain, clicksAt (9000, { 1000, 3000, 5000, 7000 }));
+    project.stop();
+    // the take was latency compensated: clicks 40 samples earlier
+    CHECK (str (clicks (playPeak2 (engine, project, 10000))) == "960 2960 4960 6960 ", "first take: %s",
+           str (clicks (playPeak2 (engine, project, 10000))).c_str());
+
+    // punch in at 4000 with 2000 samples of pre-roll, play a new note at 4500, stop at 6000
+    project.preRollSeconds = 2000.0 / fs;
+    project.seek (4000);
+    CHECK (project.record (0, err), "%s", err.toRawUTF8());
+    CHECK (engine.getPosition() == 2000, "pre-roll starts at %d", (int) engine.getPosition());
+    chain.left = chain.right = 0.25f;
+    const auto [l, r] = runEngine (engine, chain, clicksAt (4000, { 2540 })); // timeline 4540 played, 4500 after latency
+    project.stop();
+    // during the pre-roll the old take is heard (its click at 2960 -> index 960 of this run)
+    CHECK (std::abs (l[960]) > 0.4f, "old take audible in the pre-roll: %g", (double) l[960]);
+    const auto& t = project.session().tracks[0];
+    std::printf ("  punch-in: %d clips:", (int) t.clips.size());
+    for (const auto& c : t.clips) std::printf (" [%.0f..%.0f)", c.start() * fs, c.end() * fs);
+    std::printf ("\n");
+    CHECK (t.clips.size() == 3 && t.history.size() == 1, "old / new / old, version kept in Takes");
+    const auto after = playPeak2 (engine, project, 10000);
+    CHECK (str (clicks (after)) == "960 2960 4500 6960 ", "punched: %s", str (clicks (after)).c_str());
+    CHECK (std::abs (after[4500] - 0.25f) < 1e-3f, "new note at its level %g", (double) after[4500]);
+    // the replaced stretch is [punch - latency, stop - latency)
+    CHECK (std::abs (t.clips[1].start() * fs - 3960.0) < 0.5 && std::abs (t.clips[1].end() * fs - 5960.0) < 0.5,
+           "new clip %g..%g", t.clips[1].start() * fs, t.clips[1].end() * fs);
+
+    // stopping during the pre-roll records nothing and changes nothing
+    project.seek (8000);
+    project.record (0, err);
+    runEngine (engine, chain, std::vector<float> (1000, 0.0f));
+    project.stop();
+    CHECK (project.session().tracks[0].clips.size() == 3, "stopped in the pre-roll: no change");
+
+    // re-amp of an edited track keeps every clip in place, with the new sound
+    project.setLatencySamples (0);
+    CHECK (project.moveClip (0, 2, 8000.0 / fs), "move the last clip (its note 6960 -> 9000)");
+    chain.left = chain.right = 0.125f;
+    CHECK (project.reamp (0, err), "%s", err.toRawUTF8());
+    std::vector<float> rl (block), rr (block), z (block, 0.0f);
+    for (int b = 0; b < 5000 && ! engine.reachedEnd(); ++b)
+        engine.process (z.data(), rl.data(), rr.data(), block, chain);
+    project.poll();
+    const auto re = playPeak2 (engine, project, 12000);
+    CHECK (str (clicks (re)) == "960 2960 4500 9000 ", "re-amped edit: %s", str (clicks (re)).c_str());
+    // the DI is 1.0 for every note now: all at the new level
+    CHECK (std::abs (re[960] - 0.125f) < 1e-3f && std::abs (re[4500] - 0.125f) < 1e-3f, "new sound %g %g", (double) re[960], (double) re[4500]);
+}
+
+void testOldSessionStillOpens()
+{
+    // a project saved by version 0.4 (one take per track) opens as one clip
+    auto dir = freshFolder ("gsp_rec_v1");
+    dir.getChildFile ("Takes").createDirectory();
+    {
+        std::unique_ptr<juce::OutputStream> os = std::make_unique<juce::FileOutputStream> (dir.getChildFile ("Takes/Take001_som.wav"));
+        juce::WavAudioFormat wav;
+        auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions{}.withSampleRate (fs).withNumChannels (2).withBitsPerSample (24));
+        juce::AudioBuffer<float> b (2, 4800);
+        b.clear();
+        b.setSample (0, 100, 0.5f);
+        w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+    }
+    dir.getChildFile ("session.json").replaceWithText (R"({"format":"guitar-studio-pro-session","version":1,"nextTake":3,
+        "tracks":[{"name":"Base","di":"Takes/Take001_DI.wav","wet":"Takes/Take001_som.wav","diStart":0.5,"wetStart":0.5,
+                   "history":[{"di":"a.wav","wet":"b.wav","diStart":0,"wetStart":0,"label":"velho"}]}]})");
+    StudioEngine engine;
+    engine.prepare (fs, block);
+    Project project (engine, false);
+    juce::String err;
+    CHECK (project.open (dir, err), "%s", err.toRawUTF8());
+    const auto& t = project.session().tracks[0];
+    CHECK (t.clips.size() == 1 && std::abs (t.clips[0].start() - 0.5) < 1e-9 && std::abs (t.clips[0].end() - 0.6) < 1e-6,
+           "one clip 0.5..0.6 s (%g..%g)", t.clips.empty() ? -1.0 : t.clips[0].start(), t.clips.empty() ? -1.0 : t.clips[0].end());
+    CHECK (t.history.size() == 1 && t.history[0].label == "velho", "history kept");
+    CHECK (str (clicks (playPeak2 (engine, project, 30000))) == "24100 ", "plays at 0.5 s");
 }
 
 void testRenameAndTrash()
@@ -606,6 +782,9 @@ void runRecordingTests()
     runTest ("Latency: the chain itself adds no delay", testChainAddsNoDelay);
     runTest ("Recording: take history and the tone of each take", testTakesAndTone);
     runTest ("Recording: rename and delete a project", testRenameAndTrash);
+    runTest ("Editing: split, move, trim, delete, undo / redo", testClipEditing);
+    runTest ("Editing: punch-in with pre-roll, re-amp of an edited track", testPunchIn);
+    runTest ("Editing: projects from version 0.4 still open", testOldSessionStillOpens);
 }
 
 // ------------------------------------------------------------------ latency calibration
