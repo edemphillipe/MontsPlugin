@@ -37,6 +37,13 @@ set(BUILD_BENCH OFF CACHE BOOL "" FORCE)
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(rtneural)
 
+# Pitch shifting of the reference music (MIT licence). Pulls signalsmith-linear (MIT) itself.
+FetchContent_Declare(signalsmith_stretch
+    GIT_REPOSITORY https://github.com/Signalsmith-Audio/signalsmith-stretch.git
+    GIT_TAG        1.4.0
+    GIT_SHALLOW    TRUE)
+FetchContent_MakeAvailable(signalsmith_stretch)
+
 # ---- NAM core as a static library ----
 file(GLOB NAM_SOURCES
     "${nam_core_SOURCE_DIR}/NAM/*.cpp"

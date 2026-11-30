@@ -5,6 +5,7 @@
 
 #include "engine/SignalChain.h"
 #include "studio/Project.h"
+#include "studio/Transpose.h"
 
 using namespace gsptest;
 using gsp::studio::Project;
@@ -721,6 +722,131 @@ void testOldSessionStillOpens()
     CHECK (str (clicks (playPeak2 (engine, project, 30000))) == "24100 ", "plays at 0.5 s");
 }
 
+// stereo test tone: silence, then a sine from `onset` seconds on (right channel at half level)
+juce::File writeTone (const juce::File& f, double rate, double seconds, double hz, double onset)
+{
+    f.deleteFile();
+    std::unique_ptr<juce::OutputStream> os = std::make_unique<juce::FileOutputStream> (f);
+    juce::WavAudioFormat wav;
+    auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions{}.withSampleRate (rate).withNumChannels (2).withBitsPerSample (24));
+    const int n = (int) (rate * seconds);
+    juce::AudioBuffer<float> b (2, n);
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / rate;
+        const float v = t < onset ? 0.0f : (float) (0.5 * std::sin (2.0 * juce::MathConstants<double>::pi * hz * (t - onset)));
+        b.setSample (0, i, v);
+        b.setSample (1, i, v * 0.5f);
+    }
+    w->writeFromAudioSampleBuffer (b, 0, n);
+    return f;
+}
+
+// frequency from rising zero crossings in [from, to)
+double measureHz (const std::vector<float>& x, double rate, int from, int to)
+{
+    double first = -1.0, last = -1.0;
+    int count = 0;
+    for (int i = juce::jmax (1, from); i < juce::jmin ((int) x.size(), to); ++i)
+        if (x[(size_t) i - 1] < 0.0f && x[(size_t) i] >= 0.0f)
+        {
+            const double at = i - 1 + x[(size_t) i - 1] / (x[(size_t) i - 1] - x[(size_t) i]);
+            if (first < 0.0) first = at; else ++count;
+            last = at;
+        }
+    return count > 0 ? rate * count / (last - first) : 0.0;
+}
+
+void testTranspose()
+{
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    const auto dir = freshFolder ("gsp_transpose");
+    dir.createDirectory();
+    const double rate = 44100.0;
+    const auto in = writeTone (dir.getChildFile ("a440.wav"), rate, 4.0, 440.0, 1.0);
+    for (int st : { 2, -1, 7, -12, 12 })
+    {
+        const auto out = dir.getChildFile ("t" + juce::String (st) + ".wav");
+        juce::String err;
+        double lastProgress = 0.0;
+        CHECK (gsp::studio::renderTransposed (in, out, st, formats, err, [&] (double p) { lastProgress = p; return true; }), "%s", err.toRawUTF8());
+        double outRate = 0.0;
+        const auto l = readChannel (out, 0, &outRate), r = readChannel (out, 1);
+        CHECK (outRate == rate && l.size() == (size_t) (4.0 * rate), "same rate and length: %g Hz, %d samples", outRate, (int) l.size());
+        if (l.size() != (size_t) (4.0 * rate))
+            continue;
+        const double expected = 440.0 * std::pow (2.0, st / 12.0);
+        const double hz = measureHz (l, outRate, (int) (1.5 * rate), (int) (3.5 * rate));
+        const double cents = 1200.0 * std::log2 (hz / expected);
+        int onset = 0;
+        while (onset < (int) l.size() && std::abs (l[(size_t) onset]) < 0.25f)
+            ++onset;
+        float peakL = 0.0f, peakR = 0.0f;
+        for (int i = (int) (1.5 * rate); i < (int) (3.5 * rate); ++i)
+        {
+            peakL = juce::jmax (peakL, std::abs (l[(size_t) i]));
+            peakR = juce::jmax (peakR, std::abs (r[(size_t) i]));
+        }
+        std::printf ("  %+d semitones: %.2f Hz (expected %.2f, %+.1f cents), onset %.1f ms from 1 s, level L %.2f R %.2f\n", st, hz, expected, cents,
+                     (onset - rate) / rate * 1000.0, (double) peakL, (double) peakR);
+        CHECK (std::abs (cents) < 5.0, "pitch %+.1f cents off", cents);
+        CHECK (std::abs (onset - rate) / rate < 0.03, "tempo and position kept: onset %.1f ms off", (onset - rate) / rate * 1000.0);
+        CHECK (peakL > 0.4f && peakL < 0.6f && peakR > 0.18f && peakR < 0.32f, "level and stereo kept: %g %g", (double) peakL, (double) peakR);
+        CHECK (lastProgress > 0.99, "progress reaches 100%%");
+    }
+    {
+        // MP3 (most music people have): 3 s, A440 from 1 s on
+        const juce::File mp3 (juce::String (GSP_TEST_DATA) + "/a440.mp3");
+        const auto out = dir.getChildFile ("mp3.wav");
+        juce::String err;
+        CHECK (gsp::studio::renderTransposed (mp3, out, 3, formats, err), "mp3: %s", err.toRawUTF8());
+        double outRate = 0.0;
+        const auto l = readChannel (out, 0, &outRate);
+        const double hz = measureHz (l, outRate, (int) (1.5 * outRate), (int) (2.8 * outRate));
+        std::printf ("  MP3 +3 semitones: %.2f Hz (expected 523.25), %.2f s\n", hz, l.size() / juce::jmax (1.0, outRate));
+        CHECK (std::abs (1200.0 * std::log2 (hz / 523.25)) < 5.0, "mp3 transposed: %.2f Hz", hz);
+    }
+    {
+        juce::String err;
+        const auto out = dir.getChildFile ("cancel.wav");
+        CHECK (! gsp::studio::renderTransposed (in, out, 3, formats, err, [] (double) { return false; }) && ! out.exists(),
+               "cancelling leaves no file");
+        CHECK (! gsp::studio::renderTransposed (dir.getChildFile ("nao_existe.wav"), out, 3, formats, err) && err.isNotEmpty(), "missing file: clear error");
+    }
+
+    // in a project: the reference plays in the new key, saved with the project
+    StudioEngine engine;
+    engine.prepare (48000.0, block);
+    Project project (engine, false);
+    juce::String err;
+    project.open (dir.getChildFile ("proj"), err);
+    CHECK (project.setBacking (in, err), "%s", err.toRawUTF8());
+    CHECK (! project.setBackingTranspose (2, err), "not rendered yet: refused");
+    CHECK (gsp::studio::renderTransposed (in, project.transposedFileFor (2), 2, formats, err), "%s", err.toRawUTF8());
+    CHECK (project.setBackingTranspose (2, err), "%s", err.toRawUTF8());
+    auto hzPlayed = [&]
+    {
+        GainChain silent;
+        silent.left = silent.right = 0.0f;
+        project.seek (0);
+        project.play();
+        auto [l, r] = runEngine (engine, silent, std::vector<float> ((size_t) (48000 * 3), 0.0f));
+        project.stop();
+        return measureHz (l, 48000.0, 72000, 140000);
+    };
+    const double played = hzPlayed();
+    CHECK (std::abs (1200.0 * std::log2 (played / 493.88)) < 5.0, "plays transposed: %.2f Hz", played);
+    const auto folder = project.getFolder();
+    project.close();
+    project.open (folder, err);
+    CHECK (project.session().backingTranspose == 2 && std::abs (hzPlayed() - played) < 0.5, "reopened in the new key");
+    CHECK (project.setBackingTranspose (0, err) && std::abs (hzPlayed() - 440.0) < 1.0, "back to the original key");
+    CHECK (gsp::studio::describeSemitones (2) == "+2 (1 tom acima)" && gsp::studio::describeSemitones (-1) == juce::String::fromUTF8 ("-1 (meio tom abaixo)")
+               && gsp::studio::describeSemitones (5) == "+5 (2 tons e meio acima)" && gsp::studio::describeSemitones (3) == "+3 (1 tom e meio acima)",
+           "names: %s / %s", gsp::studio::describeSemitones (5).toRawUTF8(), gsp::studio::describeSemitones (3).toRawUTF8());
+}
+
 void testRenameAndTrash()
 {
     StudioEngine engine;
@@ -785,6 +911,7 @@ void runRecordingTests()
     runTest ("Editing: split, move, trim, delete, undo / redo", testClipEditing);
     runTest ("Editing: punch-in with pre-roll, re-amp of an edited track", testPunchIn);
     runTest ("Editing: projects from version 0.4 still open", testOldSessionStillOpens);
+    runTest ("Reference music: change the key, keep the tempo", testTranspose);
 }
 
 // ------------------------------------------------------------------ latency calibration

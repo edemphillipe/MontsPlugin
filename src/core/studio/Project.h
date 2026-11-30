@@ -74,6 +74,8 @@ struct SessionInfo
 {
     std::vector<TrackInfo> tracks;
     juce::String backingFile; // reference music (absolute path)
+    int backingTranspose = 0;        // semitones
+    juce::String backingTransposed;  // the transposed copy, relative to the project folder
     float backingVolumeDb = -6.0f;
     bool backingMute = false;
     bool clickOn = false;
@@ -134,6 +136,11 @@ public:
     std::function<juce::var()> toneProvider;
     bool setBacking (const juce::File& file, juce::String& error);
     void clearBacking();
+    // Key of the reference music. The transposed copy must already exist (renderTransposed
+    // into transposedFileFor): this only switches to it. 0 = the original file.
+    juce::File transposedFileFor (int semitones) const;
+    bool setBackingTranspose (int semitones, juce::String& error);
+    juce::File backingPlayFile() const; // what plays: the transposed copy, or the original
 
     juce::int64 lengthSamples() const;   // end of the last track (or of the reference music)
     bool exportMix (const juce::File& out, juce::String& error, float* peakOut = nullptr);

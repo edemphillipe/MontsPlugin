@@ -30,7 +30,8 @@ public:
 class StudioView final : public juce::Component,
                          private juce::Timer,
                          private juce::ChangeListener,
-                         private juce::ScrollBar::Listener
+                         private juce::ScrollBar::Listener,
+                         public juce::FileDragAndDropTarget
 {
 public:
     StudioView (studio::StudioEngine&, studio::Project&, juce::PropertiesFile&);
@@ -43,6 +44,12 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+
+    // drop an audio file anywhere on the tab: it becomes the reference music
+    bool isInterestedInFileDrag (const juce::StringArray&) override;
+    void fileDragEnter (const juce::StringArray&, int, int) override { dropHover = true; repaint(); }
+    void fileDragExit (const juce::StringArray&) override { dropHover = false; repaint(); }
+    void filesDropped (const juce::StringArray&, int, int) override;
 
     // editing keys (S, Delete, Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y, +, -); true if used
     bool editKey (const juce::KeyPress&);
@@ -120,6 +127,11 @@ private:
     juce::Label refName;
     juce::Slider refVolume;
     juce::ToggleButton refMute { "Mudo" };
+    juce::ComboBox refKey;
+    struct TransposeJob;
+    std::unique_ptr<TransposeJob> transposeJob;
+    void startTranspose (int semitones);
+    void checkTranspose();
 
     juce::OwnedArray<TrackHeader> headers;
     juce::AudioThumbnailCache thumbCache { 32 };
@@ -140,6 +152,7 @@ private:
     int selTrack = -1, selClip = -1;
     Hit drag;
     bool dragging = false;
+    bool dropHover = false;
     double dragAnchorSeconds = 0.0, dragDelta = 0.0;  // move: offset, trims: new edge time
     double zoom = 1.0, viewStart = 0.0;
 

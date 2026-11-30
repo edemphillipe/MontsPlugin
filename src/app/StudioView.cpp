@@ -1,8 +1,38 @@
 #include "StudioView.h"
 
+#include "studio/Transpose.h"
+
 namespace gsp::ui
 {
 using studio::StudioEngine;
+
+// renders the reference music in another key on a background thread
+struct StudioView::TransposeJob final : juce::Thread
+{
+    TransposeJob (juce::File source, juce::File target, int st)
+        : juce::Thread ("Guitar Studio Pro transpose"), in (std::move (source)), out (std::move (target)), semitones (st)
+    {
+        formats.registerBasicFormats();
+        startThread();
+    }
+    ~TransposeJob() override { stopThread (10000); }
+    void run() override
+    {
+        ok = studio::renderTransposed (in, out, semitones, formats, error, [this] (double p)
+        {
+            progress = p;
+            return ! threadShouldExit();
+        });
+        done = true;
+    }
+    const juce::File in, out;
+    const int semitones;
+    juce::AudioFormatManager formats;
+    std::atomic<double> progress { 0.0 };
+    std::atomic<bool> done { false };
+    bool ok = false;
+    juce::String error;
+};
 
 namespace
 {
@@ -187,6 +217,14 @@ StudioView::StudioView (StudioEngine& e, studio::Project& p, juce::PropertiesFil
              &timeLabel, &clickToggle, &clickVolume, &exportButton, &latencyButton, &refButton, &refRemove, &refName, &refVolume, &refMute, &noticeLabel })
         addAndMakeVisible (c);
 
+    for (int st = -12; st <= 12; ++st)
+        refKey.addItem (studio::describeSemitones (st), st + 13);
+    refKey.setSelectedId (13, juce::dontSendNotification);
+    refKey.setTooltip (utf8 ("Tom da música de referência: muda o tom sem mudar o andamento. "
+                             "A primeira vez em cada tom leva alguns segundos para preparar."));
+    refKey.onChange = [this] { startTranspose (refKey.getSelectedId() - 13); };
+    addAndMakeVisible (refKey);
+
     // edit bar
     splitButton.setTooltip (utf8 ("Corta o trecho na posição do cursor (tecla S). Clique num trecho antes para escolher a faixa."));
     deleteButton.setTooltip (utf8 ("Apaga o trecho selecionado (tecla Delete). O áudio continua na pasta Takes."));
@@ -238,6 +276,7 @@ StudioView::StudioView (StudioEngine& e, studio::Project& p, juce::PropertiesFil
 
 StudioView::~StudioView()
 {
+    transposeJob.reset();
     project.onChanged = nullptr;
     for (auto& [f, t] : thumbs)
         t->removeChangeListener (this);
@@ -546,9 +585,18 @@ void StudioView::refresh()
     }
     else
     {
-        refName.setText (utf8 ("Sem música de referência. Carregue uma música para tocar junto."), juce::dontSendNotification);
+        refName.setText (utf8 ("Sem música de referência. Carregue uma música (ou arraste o arquivo para cá) para tocar junto."), juce::dontSendNotification);
     }
     refRemove.setEnabled (s.backingFile.isNotEmpty());
+    refKey.setEnabled (s.backingFile.isNotEmpty());
+    if (transposeJob == nullptr)
+    {
+        refKey.setSelectedId (s.backingTranspose + 13, juce::dontSendNotification);
+        // the transposed copy went missing (deleted, or the project came from another computer): make it again
+        if (s.backingFile.isNotEmpty() && s.backingTranspose != 0 && project.backingPlayFile() == juce::File (s.backingFile)
+            && juce::File (s.backingFile).existsAsFile())
+            startTranspose (s.backingTranspose);
+    }
     refVolume.setValue (s.backingVolumeDb, juce::dontSendNotification);
     refMute.setToggleState (s.backingMute, juce::dontSendNotification);
     clickToggle.setToggleState (s.clickOn, juce::dontSendNotification);
@@ -580,6 +628,96 @@ juce::AudioThumbnail* StudioView::thumbFor (const juce::String& wetFile)
 }
 
 void StudioView::changeListenerCallback (juce::ChangeBroadcaster*) { repaint (tracksArea.getUnion (refArea)); }
+
+bool StudioView::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    if (! project.isOpen())
+        return false;
+    for (const auto& f : files)
+        if (project.getFormats().findFormatForFileExtension (juce::File (f).getFileExtension()) != nullptr)
+            return true;
+    return false;
+}
+
+void StudioView::filesDropped (const juce::StringArray& files, int, int)
+{
+    dropHover = false;
+    repaint();
+    for (const auto& path : files)
+    {
+        const juce::File f (path);
+        if (project.getFormats().findFormatForFileExtension (f.getFileExtension()) == nullptr)
+            continue;
+        if (engine.getState() == StudioEngine::State::recording || engine.getState() == StudioEngine::State::reamping)
+        {
+            notify (utf8 ("Pare a gravação antes de trocar a música de referência."), true);
+            return;
+        }
+        transposeJob.reset();
+        juce::String err;
+        if (project.setBacking (f, err))
+            notify (utf8 ("Música de referência: ") + f.getFileName());
+        else
+            notify (err, true);
+        return;
+    }
+}
+
+void StudioView::startTranspose (int st)
+{
+    auto& s = project.session();
+    if (s.backingFile.isEmpty())
+        return;
+    transposeJob.reset(); // a new choice cancels one being prepared
+    juce::String err;
+    const auto target = project.transposedFileFor (st);
+    if (st == 0 || target.existsAsFile())
+    {
+        if (project.setBackingTranspose (st, err))
+            notify (utf8 ("Música de referência no tom ") + studio::describeSemitones (st) + ".");
+        else
+            notify (err, true);
+        return;
+    }
+    if (engine.getState() == StudioEngine::State::recording || engine.getState() == StudioEngine::State::reamping)
+    {
+        refKey.setSelectedId (s.backingTranspose + 13, juce::dontSendNotification);
+        notify (utf8 ("Pare a gravação antes de mudar o tom."), true);
+        return;
+    }
+    transposeJob = std::make_unique<TransposeJob> (juce::File (s.backingFile), target, st);
+    notify (utf8 ("Preparando a música no tom ") + studio::describeSemitones (st) + "... 0%");
+}
+
+void StudioView::checkTranspose()
+{
+    if (transposeJob == nullptr)
+        return;
+    const auto st = transposeJob->semitones;
+    if (! transposeJob->done)
+    {
+        notify (utf8 ("Preparando a música no tom ") + studio::describeSemitones (st) + "... "
+                + juce::String (juce::roundToInt (transposeJob->progress * 100.0)) + "%");
+        return;
+    }
+    const bool ok = transposeJob->ok;
+    const auto err = transposeJob->error;
+    const auto source = transposeJob->in;
+    transposeJob.reset();
+    auto& s = project.session();
+    if (source != juce::File (s.backingFile))
+        return; // the reference music changed meanwhile
+    juce::String e;
+    if (! ok)
+    {
+        refKey.setSelectedId (s.backingTranspose + 13, juce::dontSendNotification);
+        notify (err, true);
+    }
+    else if (project.setBackingTranspose (st, e))
+        notify (utf8 ("Música de referência no tom ") + studio::describeSemitones (st) + utf8 (" (andamento igual ao original)."));
+    else
+        notify (e, true);
+}
 
 void StudioView::notify (const juce::String& text, bool error)
 {
@@ -817,7 +955,9 @@ void StudioView::resized()
         refMute.setBounds (row1);
         auto row2 = h.removeFromBottom (18);
         row2.removeFromLeft (24);
-        refVolume.setBounds (row2.removeFromLeft (180));
+        refVolume.setBounds (row2.removeFromLeft (96));
+        row2.removeFromLeft (6);
+        refKey.setBounds (row2.withTrimmedTop (-2));
         refName.setBounds (refArea.withTrimmedLeft (headerWidth).reduced (6, 3).removeFromTop (16)
                                .withWidth (juce::jmin (refArea.getWidth() - headerWidth - 12,
                                                        juce::GlyphArrangement::getStringWidthInt (refName.getFont(), refName.getText()) + 16)));
@@ -1189,6 +1329,17 @@ void StudioView::paint (juce::Graphics& g)
         tri.addTriangle (x - 5.0f, (float) lanes.getY(), x + 5.0f, (float) lanes.getY(), x, (float) lanes.getY() + 7.0f);
         g.fillPath (tri);
     }
+
+    if (dropHover)
+    {
+        const auto r = refArea.getUnion (tracksArea).toFloat();
+        g.setColour (colours::accent.withAlpha (0.12f));
+        g.fillRoundedRectangle (r, 6.0f);
+        g.setColour (colours::accent);
+        g.drawRoundedRectangle (r.reduced (1.0f), 6.0f, 2.0f);
+        g.setFont (juce::FontOptions (18.0f, juce::Font::bold));
+        g.drawText (utf8 ("Solte para usar como música de referência"), r.toNearestInt(), juce::Justification::centred);
+    }
 }
 
 // ---------------------------------------------------------------- mouse
@@ -1316,6 +1467,7 @@ void StudioView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWhe
 void StudioView::timerCallback()
 {
     project.poll();
+    checkTranspose();
     if (needsRefresh)
         refresh();
     const auto st = engine.getState();

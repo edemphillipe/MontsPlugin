@@ -109,6 +109,8 @@ juce::var SessionInfo::toVar() const
     backing->setProperty ("file", backingFile);
     backing->setProperty ("volume", backingVolumeDb);
     backing->setProperty ("mute", backingMute);
+    backing->setProperty ("transpose", backingTranspose);
+    backing->setProperty ("transposedFile", backingTransposed);
     root->setProperty ("reference", juce::var (backing));
     auto* click = new juce::DynamicObject();
     click->setProperty ("on", clickOn);
@@ -150,6 +152,8 @@ SessionInfo SessionInfo::fromVar (const juce::var& v)
     s.backingFile = backing.getProperty ("file", {}).toString();
     s.backingVolumeDb = juce::jlimit (-80.0f, 12.0f, (float) (double) backing.getProperty ("volume", -6.0));
     s.backingMute = (bool) backing.getProperty ("mute", false);
+    s.backingTranspose = juce::jlimit (-12, 12, (int) backing.getProperty ("transpose", 0));
+    s.backingTransposed = backing.getProperty ("transposedFile", {}).toString();
     const auto click = v.getProperty ("click", {});
     s.clickOn = (bool) click.getProperty ("on", false);
     s.clickVolumeDb = juce::jlimit (-60.0f, 6.0f, (float) (double) click.getProperty ("volume", -12.0));
@@ -365,7 +369,7 @@ std::unique_ptr<StudioEngine::Graph> Project::buildGraph (bool rt, double rate, 
     }
     if (info.backingFile.isNotEmpty())
     {
-        g->backing = makePlayer (juce::File (info.backingFile), 0, rt, rate, block);
+        g->backing = makePlayer (backingPlayFile(), 0, rt, rate, block);
         if (g->backing == nullptr)
             missing.add (juce::String::fromUTF8 ("música de referência"));
     }
@@ -853,6 +857,8 @@ bool Project::setBacking (const juce::File& file, juce::String& error)
     }
     stop();
     info.backingFile = file.getFullPathName();
+    info.backingTranspose = 0;
+    info.backingTransposed.clear();
     save();
     pushMixer();
     rebuild (error);
@@ -865,11 +871,55 @@ void Project::clearBacking()
 {
     stop();
     info.backingFile.clear();
+    info.backingTranspose = 0;
+    info.backingTransposed.clear();
     save();
     juce::String err;
     rebuild (err);
     if (onChanged)
         onChanged();
+}
+
+juce::File Project::transposedFileFor (int st) const
+{
+    const auto name = juce::File (info.backingFile).getFileNameWithoutExtension();
+    return folder.getChildFile (juce::String::fromUTF8 ("Referência"))
+        .getChildFile (juce::File::createLegalFileName (name + " (" + (st > 0 ? "+" : "") + juce::String (st) + ").wav"));
+}
+
+juce::File Project::backingPlayFile() const
+{
+    if (info.backingTranspose != 0 && info.backingTransposed.isNotEmpty())
+        if (const auto f = fileFor (info.backingTransposed); f.existsAsFile())
+            return f;
+    return juce::File (info.backingFile);
+}
+
+bool Project::setBackingTranspose (int st, juce::String& error)
+{
+    if (! isOpen() || info.backingFile.isEmpty())
+    {
+        error = juce::String::fromUTF8 ("Carregue uma música de referência primeiro.");
+        return false;
+    }
+    st = juce::jlimit (-12, 12, st);
+    const auto f = transposedFileFor (st);
+    if (st != 0 && ! f.existsAsFile())
+    {
+        error = juce::String::fromUTF8 ("A versão com o tom novo ainda não foi gerada.");
+        return false;
+    }
+    stop();
+    info.backingTranspose = st;
+    info.backingTransposed = st != 0 ? f.getRelativePathFrom (folder).replaceCharacter ('\\', '/') : juce::String();
+    save();
+    juce::String err;
+    const bool ok = rebuild (err);
+    if (! ok)
+        error = err;
+    if (onChanged)
+        onChanged();
+    return ok;
 }
 
 bool Project::exportMix (const juce::File& out, juce::String& error, float* peakOut)
