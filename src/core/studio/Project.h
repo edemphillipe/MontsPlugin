@@ -12,6 +12,7 @@
 // All methods run on the UI thread.
 
 #include "studio/StudioEngine.h"
+#include "studio/Mastering.h"
 
 #include <algorithm>
 #include <cmath>
@@ -143,7 +144,9 @@ public:
     juce::File backingPlayFile() const; // what plays: the transposed copy, or the original
 
     juce::int64 lengthSamples() const;   // end of the last track (or of the reference music)
-    bool exportMix (const juce::File& out, juce::String& error, float* peakOut = nullptr);
+    // master: automatic mastering (see Mastering.h) before writing; nullptr = the plain mix
+    bool exportMix (const juce::File& out, juce::String& error, float* peakOut = nullptr,
+                    const MasterSettings* master = nullptr, MasterReport* masterReport = nullptr);
 
     juce::File fileFor (const juce::String& relative) const { return folder.getChildFile (relative); }
     juce::AudioFormatManager& getFormats() { return formats; }

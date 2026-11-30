@@ -6,6 +6,7 @@
 #include "engine/SignalChain.h"
 #include "studio/Project.h"
 #include "studio/Transpose.h"
+#include "studio/Mastering.h"
 
 using namespace gsptest;
 using gsp::studio::Project;
@@ -847,6 +848,156 @@ void testTranspose()
            "names: %s / %s", gsp::studio::describeSemitones (5).toRawUTF8(), gsp::studio::describeSemitones (3).toRawUTF8());
 }
 
+juce::AudioBuffer<float> sineBuffer (double fs, double seconds, double hz, double peakDb, double phase = 0.0)
+{
+    juce::AudioBuffer<float> b (2, (int) (fs * seconds));
+    const double a = std::pow (10.0, peakDb / 20.0);
+    for (int i = 0; i < b.getNumSamples(); ++i)
+    {
+        const float v = (float) (a * std::sin (2.0 * juce::MathConstants<double>::pi * hz * i / fs + phase));
+        b.setSample (0, i, v);
+        b.setSample (1, i, v);
+    }
+    return b;
+}
+
+// a guitar-ish mix: plucked notes with harmonics, some loud accents, a quiet intro
+juce::AudioBuffer<float> fakeMix (double fs, double seconds, double levelDb, unsigned seed)
+{
+    juce::AudioBuffer<float> b (2, (int) (fs * seconds));
+    b.clear();
+    juce::Random rnd ((juce::int64) seed);
+    const double notes[] = { 82.4, 110.0, 146.8, 196.0, 246.9, 329.6 };
+    for (double t = 0.0; t < seconds - 0.1; t += 0.25)
+    {
+        const double f = notes[rnd.nextInt (6)] * (rnd.nextBool() ? 1.0 : 2.0);
+        const double amp = (t < 4.0 ? 0.15 : 0.5) * (rnd.nextInt (8) == 0 ? 2.0 : 1.0);
+        const int start = (int) (t * fs);
+        const float pan = rnd.nextFloat();
+        for (int i = start; i < b.getNumSamples(); ++i)
+        {
+            const double tt = (i - start) / fs;
+            const double env = std::exp (-tt * 3.0);
+            if (env < 1e-3) break;
+            double v = 0.0;
+            for (int h = 1; h <= 6; ++h)
+                v += std::sin (2.0 * juce::MathConstants<double>::pi * f * h * tt) / h;
+            v *= amp * env;
+            b.addSample (0, i, (float) v * (1.0f - pan * 0.5f));
+            b.addSample (1, i, (float) v * (0.5f + pan * 0.5f));
+        }
+    }
+    b.applyGain ((float) std::pow (10.0, (levelDb - gsp::studio::measureLufs (b, fs)) / 20.0));
+    return b;
+}
+
+void testMastering()
+{
+    using namespace gsp::studio;
+    const double fs = 48000.0;
+    // EBU Tech 3341 test signals
+    for (double rate : { 44100.0, 48000.0, 96000.0 })
+    {
+        const double l = measureLufs (sineBuffer (rate, 20.0, 1000.0, -23.0), rate);
+        CHECK (std::abs (l + 23.0) < 0.1, "1 kHz at -23 dBFS reads -23 LUFS at %g Hz: %.2f", rate, l);
+    }
+    {
+        auto quiet = sineBuffer (fs, 10.0, 1000.0, -36.0), loud = sineBuffer (fs, 60.0, 1000.0, -23.0);
+        juce::AudioBuffer<float> b (2, quiet.getNumSamples() * 2 + loud.getNumSamples());
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            b.copyFrom (ch, 0, quiet, ch, 0, quiet.getNumSamples());
+            b.copyFrom (ch, quiet.getNumSamples(), loud, ch, 0, loud.getNumSamples());
+            b.copyFrom (ch, quiet.getNumSamples() + loud.getNumSamples(), quiet, ch, 0, quiet.getNumSamples());
+        }
+        const double l = measureLufs (b, fs);
+        CHECK (std::abs (l + 23.0) < 0.1, "relative gate (EBU 3341 case 3): %.2f", l);
+        juce::AudioBuffer<float> silent (2, 48000);
+        silent.clear();
+        CHECK (measureLufs (silent, fs) <= -70.0, "silence");
+        // samples at +-0.707, the wave between them reaches 1.0
+        const double tp = measureTruePeakDb (sineBuffer (fs, 1.0, fs / 4.0, 0.0, juce::MathConstants<double>::pi / 4.0), fs);
+        CHECK (std::abs (tp) < 0.2, "true peak between samples: %.2f dBTP (samples at -3 dB)", tp);
+        std::printf ("  meter: EBU 3341 sine and gate within 0.1 LU, inter-sample peak %.2f dBTP\n", tp);
+    }
+
+    const MasterSettings settings;
+    struct Case { const char* name; double level; double seconds; };
+    for (const auto& c : { Case { "quiet mix (-28 LUFS)", -28.0, 30.0 }, Case { "loud mix (-9 LUFS)", -9.0, 30.0 }, Case { "normal mix (-18 LUFS)", -18.0, 30.0 } })
+    {
+        auto b = fakeMix (fs, c.seconds, c.level, 7);
+        const int n = b.getNumSamples();
+        MasterReport r;
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        CHECK (masterMix (b, fs, settings, r), "mastered");
+        const auto ms = juce::Time::getMillisecondCounterHiRes() - t0;
+        std::printf ("  %s: %.1f LUFS %.1f dBTP -> %.1f LUFS %.2f dBTP (glue %.1f dB, limiter %.1f dB) in %.0f ms for %.0f s\n", c.name,
+                     r.inputLufs, r.inputTruePeakDb, r.outputLufs, r.outputTruePeakDb, r.compressionDb, r.limitingDb, ms, c.seconds);
+        CHECK (b.getNumSamples() == n, "same length");
+        CHECK (r.reachedTarget && std::abs (measureLufs (b, fs) + 14.0) < 0.2, "-14 LUFS: %.2f", measureLufs (b, fs));
+        CHECK (measureTruePeakDb (b, fs) <= -0.98, "true peak under -1 dBTP: %.2f", measureTruePeakDb (b, fs));
+        CHECK (r.compressionDb > 0.5 && r.compressionDb <= 4.0, "gentle glue: %.1f dB", r.compressionDb);
+        // the quiet intro stays quieter than the rest (dynamics kept)
+        juce::AudioBuffer<float> intro (2, (int) (3.5 * fs)), rest (2, (int) (20 * fs));
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            intro.copyFrom (ch, 0, b, ch, 0, intro.getNumSamples());
+            rest.copyFrom (ch, 0, b, ch, (int) (6 * fs), rest.getNumSamples());
+        }
+        const double gap = measureLufs (rest, fs) - measureLufs (intro, fs);
+        CHECK (gap > 6.0, "intro still %.1f LU quieter (was about 10)", gap);
+    }
+    {
+        // a few clicks in silence can't reach -14 without squashing: stops at the limit, peaks still safe
+        juce::AudioBuffer<float> b (2, (int) (fs * 10));
+        b.clear();
+        for (int k = 1; k < 10; ++k)
+            for (int i = 0; i < 480; ++i)
+                for (int ch = 0; ch < 2; ++ch)
+                    b.setSample (ch, k * 48000 + i, 0.3f * std::sin (i * 0.3f) * std::exp (-i / 100.0f));
+        MasterReport r;
+        CHECK (masterMix (b, fs, settings, r), "mastered");
+        std::printf ("  clicks only: %.1f -> %.1f LUFS, limiter %.1f dB, %.2f dBTP\n", r.inputLufs, r.outputLufs, r.limitingDb, r.outputTruePeakDb);
+        CHECK (! r.reachedTarget && r.limitingDb <= settings.maxLimitingDb + 0.1 && measureTruePeakDb (b, fs) <= -0.98,
+               "too dynamic: target not forced (%.1f dB limiting)", r.limitingDb);
+        juce::AudioBuffer<float> silent (2, 48000);
+        silent.clear();
+        CHECK (! masterMix (silent, fs, settings, r), "silence is left alone");
+    }
+    {
+        // exporting a project with mastering on
+        StudioEngine engine;
+        engine.prepare (fs, block);
+        Project project (engine, false);
+        juce::String err;
+        project.open (freshFolder ("gsp_master_export"), err);
+        GainChain chain;
+        chain.left = chain.right = 1.0f;
+        const auto take = fakeMix (fs, 12.0, -24.0, 3);
+        project.record (-1, err);
+        runEngine (engine, chain, std::vector<float> (take.getReadPointer (0), take.getReadPointer (0) + take.getNumSamples()));
+        project.stop();
+        const auto plain = project.getFolder().getChildFile ("plain.wav"), mastered = project.getFolder().getChildFile ("master.wav");
+        float peak = 0.0f;
+        MasterReport r;
+        CHECK (project.exportMix (plain, err, &peak), "%s", err.toRawUTF8());
+        CHECK (project.exportMix (mastered, err, &peak, &settings, &r), "%s", err.toRawUTF8());
+        auto load = [] (const juce::File& f)
+        {
+            const auto l = readChannel (f, 0), rr = readChannel (f, 1);
+            juce::AudioBuffer<float> b (2, (int) l.size());
+            b.copyFrom (0, 0, l.data(), (int) l.size());
+            b.copyFrom (1, 0, rr.data(), (int) rr.size());
+            return b;
+        };
+        const auto a = load (plain), m = load (mastered);
+        std::printf ("  export: plain %.1f LUFS, mastered %.1f LUFS %.2f dBTP\n", measureLufs (a, fs), measureLufs (m, fs), measureTruePeakDb (m, fs));
+        CHECK (a.getNumSamples() == m.getNumSamples(), "same length");
+        CHECK (measureLufs (a, fs) < -25.0, "plain export left as it was (quiet take)");
+        CHECK (std::abs (measureLufs (m, fs) + 14.0) < 0.2 && measureTruePeakDb (m, fs) <= -0.98, "mastered export");
+    }
+}
+
 void testRenameAndTrash()
 {
     StudioEngine engine;
@@ -912,6 +1063,7 @@ void runRecordingTests()
     runTest ("Editing: punch-in with pre-roll, re-amp of an edited track", testPunchIn);
     runTest ("Editing: projects from version 0.4 still open", testOldSessionStillOpens);
     runTest ("Reference music: change the key, keep the tempo", testTranspose);
+    runTest ("Mastering: loudness meter, -14 LUFS, -1 dBTP", testMastering);
 }
 
 // ------------------------------------------------------------------ latency calibration

@@ -117,6 +117,7 @@ private:
     juce::ToggleButton clickToggle { juce::String::fromUTF8 ("Metrônomo") };
     juce::Slider clickVolume;
     juce::TextButton exportButton { "Exportar mix" };
+    juce::ToggleButton masterToggle { "Masterizar" };
 public:
     juce::TextButton latencyButton { juce::String::fromUTF8 ("Latência...") };
     std::function<void()> onLatency;

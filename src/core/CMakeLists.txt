@@ -20,6 +20,7 @@ target_sources(gsp_core INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/captures/CaptureLoader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsp/Resampler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/studio/Transpose.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/studio/Mastering.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/SignalChain.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/Pedalboard.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/effects/Drives.cpp

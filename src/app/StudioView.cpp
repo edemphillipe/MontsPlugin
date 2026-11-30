@@ -193,6 +193,11 @@ StudioView::StudioView (StudioEngine& e, studio::Project& p, juce::PropertiesFil
     clickVolume.onDragEnd = [this] { project.save(); };
     exportButton.setTooltip (utf8 ("Junta todas as faixas (com volume, pan, mudo e solo) e a música de referência num WAV estéreo"));
     exportButton.onClick = [this] { exportMix(); };
+    masterToggle.setToggleState (settings.getBoolValue ("exportMaster", true), juce::dontSendNotification);
+    masterToggle.setTooltip (utf8 ("Masterização automática ao exportar: EQ de limpeza, compressão suave e limitador. "
+                                   "Deixa a música no volume das plataformas (−14 LUFS, Spotify/YouTube) com pico abaixo de −1 dBTP."));
+    masterToggle.onClick = [this] { settings.setValue ("exportMaster", masterToggle.getToggleState()); };
+    addAndMakeVisible (masterToggle);
     latencyButton.setTooltip (utf8 ("Atraso da interface: medir com um cabo para a gravação ficar no tempo certo, e dicas para ouvir com menos atraso"));
     latencyButton.onClick = [this] { if (onLatency) onLatency(); };
 
@@ -778,14 +783,28 @@ void StudioView::exportMix()
             f = f.withFileExtension ("wav");
         juce::String err;
         float peak = 0.0f;
-        if (! project.exportMix (f, err, &peak))
+        const bool master = masterToggle.getToggleState();
+        const studio::MasterSettings ms;
+        studio::MasterReport report;
+        if (! project.exportMix (f, err, &peak, master ? &ms : nullptr, &report))
         {
             notify (err, true);
             return;
         }
+        auto num = [] (double v) { return juce::String (v, 1).replaceCharacter ('.', ','); };
+        if (master && report.outputLufs > -70.0)
+        {
+            juce::String text = "Mix exportado e masterizado: " + f.getFileName() + " (" + num (report.outputLufs) + " LUFS, pico "
+                                + num (report.outputTruePeakDb) + " dBTP)";
+            if (! report.reachedTarget)
+                text += utf8 (". A mixagem é muito dinâmica: parou em ") + num (report.outputLufs)
+                        + utf8 (" LUFS para não esmagar o som. Suba as partes baixas e exporte de novo.");
+            notify (text, ! report.reachedTarget);
+            return;
+        }
         const auto peakDb = juce::Decibels::gainToDecibels (peak, -100.0f);
         notify ("Mix exportado: " + f.getFileName() + " (pico " + juce::String (peakDb, 1) + " dBFS)"
-                    + (peak >= 1.0f ? utf8 (". Passou de 0 dB e vai distorcer: abaixe os volumes das faixas.") : juce::String()),
+                    + (peak >= 1.0f ? utf8 (". Passou de 0 dB e vai distorcer: abaixe os volumes das faixas ou ligue Masterizar.") : juce::String()),
                 peak >= 1.0f);
     });
 }
@@ -910,6 +929,8 @@ void StudioView::resized()
     top.removeFromLeft (8);
     timeLabel.setBounds (top.removeFromLeft (100));
     exportButton.setBounds (top.removeFromRight (110));
+    top.removeFromRight (2);
+    masterToggle.setBounds (top.removeFromRight (100));
     top.removeFromRight (6);
     latencyButton.setBounds (top.removeFromRight (90));
     top.removeFromRight (16);

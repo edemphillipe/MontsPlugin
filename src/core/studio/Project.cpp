@@ -922,7 +922,7 @@ bool Project::setBackingTranspose (int st, juce::String& error)
     return ok;
 }
 
-bool Project::exportMix (const juce::File& out, juce::String& error, float* peakOut)
+bool Project::exportMix (const juce::File& out, juce::String& error, float* peakOut, const MasterSettings* master, MasterReport* masterReport)
 {
     const double rate = engine.getSampleRate();
     constexpr int block = 4096;
@@ -966,23 +966,29 @@ bool Project::exportMix (const juce::File& out, juce::String& error, float* peak
         }
     } silent;
 
-    juce::AudioBuffer<float> buf (2, block);
+    // the whole mix in memory (a 5 minute song is about 110 MB), so the mastering can look at all of it
+    juce::AudioBuffer<float> mix (2, (int) total);
     std::vector<float> zeros ((size_t) block, 0.0f);
-    float peak = 0.0f;
     for (juce::int64 done = 0; done < total;)
     {
         const int n = (int) juce::jmin ((juce::int64) block, total - done);
-        offline.process (zeros.data(), buf.getWritePointer (0), buf.getWritePointer (1), n, silent);
-        peak = juce::jmax (peak, buf.getMagnitude (0, n));
-        if (! writer->writeFromAudioSampleBuffer (buf, 0, n))
-        {
-            error = "Erro ao escrever " + out.getFullPathName();
-            return false;
-        }
+        offline.process (zeros.data(), mix.getWritePointer (0, (int) done), mix.getWritePointer (1, (int) done), n, silent);
         done += n;
     }
+    if (master != nullptr)
+    {
+        MasterReport r;
+        masterMix (mix, rate, *master, r);
+        if (masterReport != nullptr)
+            *masterReport = r;
+    }
     if (peakOut != nullptr)
-        *peakOut = peak;
+        *peakOut = mix.getMagnitude (0, mix.getNumSamples());
+    if (! writer->writeFromAudioSampleBuffer (mix, 0, mix.getNumSamples()))
+    {
+        error = "Erro ao escrever " + out.getFullPathName();
+        return false;
+    }
     return true;
 }
 
