@@ -181,20 +181,81 @@ void testResampler()
 
 void testGate()
 {
+    constexpr double sr = 48000.0;
     gsp::NoiseGate gate;
-    gate.prepare (48000.0);
+    gate.prepare (sr);
     gate.setThresholdDb (-50.0f);
-    std::vector<float> hiss (48000);
     std::mt19937 rng (3);
-    std::normal_distribution<float> nd (0.0f, 0.0005f); // ~ -66 dBFS
+
+    // hiss only: its random peaks reach about -54 dB, its RMS is about -66 dB -> silenced
+    std::vector<float> hiss (48000);
+    std::normal_distribution<float> nd (0.0f, 0.0005f);
     for (auto& s : hiss) s = nd (rng);
     gate.process (hiss.data(), (int) hiss.size());
-    CHECK (rms (hiss, 24000) < 1e-6, "gate did not close on hiss (rms %g)", rms (hiss, 24000));
+    CHECK (rms (hiss, 24000) < 0.0005 * 0.01, "hiss not reduced by 40 dB (rms %g)", rms (hiss, 24000));
 
-    auto note = guitarLikeSignal (24000, 48000.0);
+    // a played note goes through untouched, attack included
+    gate.reset();
+    gate.process (hiss.data(), (int) hiss.size()); // settle closed
+    auto note = guitarLikeSignal (24000, sr);
     const auto original = note;
     gate.process (note.data(), (int) note.size());
-    CHECK (rms (note, 2000) > 0.9 * rms (original, 2000), "gate attenuated a played note");
+    CHECK (rms (note, 2000) > 0.95 * rms (original, 2000), "gate attenuated a played note");
+    CHECK (rms (note, 48, 480) > 0.7 * rms (original, 48, 480), "pick attack was cut");
+
+    // a low E dying away through the threshold, with hiss: the gain must go down smoothly,
+    // never flutter (the old gate opened and closed on every cycle -> crackling)
+    gsp::NoiseGate g2;
+    g2.prepare (sr);
+    g2.setThresholdDb (-50.0f);
+    const int len = (int) (sr * 4);
+    std::vector<float> decay ((size_t) len), ones ((size_t) len, 1.0f);
+    for (int i = 0; i < len; ++i)
+    {
+        const double t = i / sr;
+        decay[(size_t) i] = (float) (0.3 * std::exp (-t / 0.45) * std::sin (2.0 * 3.14159265358979 * 82.4 * t)) + nd (rng);
+    }
+    std::vector<float> gated = decay;
+    g2.process (gated.data(), len);
+    // gain per 10 ms frame = rms(out)/rms(in); count audible direction changes larger than 1 dB
+    int reversals = 0, lastDir = 0;
+    double prev = 1.0, minGain = 1.0;
+    for (size_t f = 0; f + 480 <= (size_t) len; f += 480)
+    {
+        const double gIn = rms (decay, f, f + 480), gOut = rms (gated, f, f + 480);
+        const double g = gOut / std::max (gIn, 1e-12);
+        minGain = std::min (minGain, g);
+        const double dDb = 20.0 * std::log10 (std::max (g, 1e-9) / std::max (prev, 1e-9));
+        if (std::abs (dDb) > 1.0 && std::max (g, prev) > 0.03) // movement deep under -30 dB is inaudible
+        {
+            const int dir = dDb > 0 ? 1 : -1;
+            if (lastDir != 0 && dir != lastDir) ++reversals;
+            lastDir = dir;
+            prev = g;
+        }
+    }
+    std::printf ("  decaying low E through the threshold: %d gain reversals, tail reduced to %.1f dB\n",
+                 reversals, 20.0 * std::log10 (std::max (minGain, 1e-9)));
+    CHECK (reversals == 0, "gain flutters while the note dies (%d reversals)", reversals);
+    CHECK (minGain < 0.01, "noise after the note not reduced");
+
+    // threshold just above the hiss: single noise peaks cross it. The old peak gate kept
+    // popping open on them (bursts of amplified hiss, heard as crackling); now the hiss stays
+    // down and steady
+    gsp::NoiseGate g3;
+    g3.prepare (sr);
+    g3.setThresholdDb (-57.0f);
+    std::vector<float> h2 ((size_t) sr * 3);
+    for (auto& v : h2) v = nd (rng);
+    const auto h2in = h2;
+    g3.process (h2.data(), (int) h2.size());
+    int bursts = 0;
+    for (size_t f = (size_t) sr; f + 480 <= h2.size(); f += 480)
+        if (rms (h2, f, f + 480) > 0.1 * rms (h2in, f, f + 480)) ++bursts;
+    std::printf ("  hiss with the threshold just above it: %d bursts through in 2 s, reduced by %.1f dB\n",
+                 bursts, 20.0 * std::log10 (rms (h2, (size_t) sr) / rms (h2in, (size_t) sr)));
+    CHECK (bursts == 0, "hiss pops through the gate (%d bursts)", bursts);
+    juce::ignoreUnused (ones);
 }
 
 void testSignalChainSwap()
