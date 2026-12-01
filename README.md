@@ -13,7 +13,7 @@ Estúdio de guitarra **standalone** (não precisa de DAW) para **macOS** e **Win
 | Troca de captura sem parar o áudio (fade de 15 ms) | Pronto | Teste automático sem cliques nem NaN |
 | Normalização de volume das capturas NAM (-18 dB, mesmo padrão do plugin NAM) | Pronto | |
 | IR de gabinete (WAV/AIFF) | Pronto | Usa a convolução do JUCE; precisa do seu teste de ouvido |
-| Noise gate, EQ de 3 bandas (64 bits), ganho de entrada e saída, medidores | Pronto | Testes do gate; EQ precisa de teste de ouvido |
+| Noise gate no estilo redutor de ruído (expansor suave): enquanto você toca nada é cortado; abaixo do LIMIAR o volume desce aos poucos (cada dB abaixo tira 4 dB), com detector RMS, hold de 150 ms e abertura em 0,5 ms. Sem liga-desliga seco, sem picotar o fim das notas | Pronto | Testes: chiado reduzido mais de 40 dB, nota e ataque passam inteiros, nota grave morrendo sem o gate tremular, chiado com o limiar logo acima dele sem estourar; EQ precisa de teste de ouvido |
 | Biblioteca: pasta, organização por fabricante/modelo (subpastas), busca, favoritos, anterior/próxima | Pronto | |
 | Lembrar configurações (interface, captura, IR, knobs, favoritos) | Pronto | |
 | Pedaleira com 11 pedais (o distortion CRUNCH tem GAIN, BASS, MIDDLE, TREBLE e LEVEL, no estilo amp britânico): compressor, boost, overdrive, distortion, fuzz, chorus, flanger, phaser, tremolo, delay (com modo Dual), reverb | Pronto | 15 testes automáticos (knob de ganho aumenta a distorção, aliasing abaixo de -30 dB, bypass transparente, troca liga/desliga sem clique, sem NaN); precisa do seu teste de ouvido |
