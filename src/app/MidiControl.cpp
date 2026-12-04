@@ -5,7 +5,14 @@ namespace gsp::ui
 
 namespace
 {
+// Every live instance (the plugin can have several windows open); `instance` is the one in
+// use: the newest, or the one the mouse was last over.
 MidiLearnMouse* instance = nullptr;
+juce::Array<MidiLearnMouse*>& allInstances()
+{
+    static juce::Array<MidiLearnMouse*> list;
+    return list;
+}
 
 juce::String kindName (midi::Kind k)
 {
@@ -25,9 +32,19 @@ void tagMidi (juce::Component& c, const juce::String& target, midi::Kind kind, c
     p.set ("midiLabel", label);
 }
 
-MidiLearnMouse::MidiLearnMouse() { instance = this; }
-MidiLearnMouse::~MidiLearnMouse() { if (instance == this) instance = nullptr; }
+MidiLearnMouse::MidiLearnMouse()
+{
+    allInstances().add (this);
+    instance = this;
+}
+MidiLearnMouse::~MidiLearnMouse()
+{
+    allInstances().removeFirstMatchingValue (this);
+    if (instance == this)
+        instance = allInstances().getLast();
+}
 MidiLearnMouse* MidiLearnMouse::get() { return instance; }
+void MidiLearnMouse::mouseEnter (const juce::MouseEvent&) { instance = this; }
 
 void MidiLearnMouse::mouseDown (const juce::MouseEvent& e)
 {
@@ -70,7 +87,8 @@ const std::vector<MidiCommand>& midiCommands()
 }
 
 // ============================================================================ MidiPanel
-MidiPanel::MidiPanel (midi::MidiMap& m, juce::StringArray presetNames) : map (m), presets (std::move (presetNames))
+MidiPanel::MidiPanel (midi::MidiMap& m, juce::StringArray presetNames, bool daw)
+    : map (m), presets (std::move (presetNames)), insideDaw (daw)
 {
     auto heading = [this] (juce::Label& l, const juce::String& text)
     {
@@ -114,6 +132,8 @@ MidiPanel::MidiPanel (midi::MidiMap& m, juce::StringArray presetNames) : map (m)
 
     for (const auto& c : midiCommands())
     {
+        if (insideDaw && (juce::String (c.target) == "cmd:play" || juce::String (c.target) == "cmd:record"))
+            continue; // no recording tab in the plugin
         auto* l = cmdLabels.add (new juce::Label ({}, juce::String::fromUTF8 (c.name)));
         l->setFont (juce::FontOptions (12.5f));
         addAndMakeVisible (l);
@@ -143,15 +163,20 @@ void MidiPanel::rebuild()
         }
     if (inputToggles.isEmpty())
     {
-        auto* t = inputToggles.add (new juce::ToggleButton (juce::String::fromUTF8 ("Nenhum controlador MIDI conectado (conecte e abra esta janela de novo)")));
+        auto* t = inputToggles.add (new juce::ToggleButton (insideDaw
+            ? juce::String::fromUTF8 ("O MIDI vem da DAW: envie o controlador para a trilha deste plugin")
+            : juce::String::fromUTF8 ("Nenhum controlador MIDI conectado (conecte e abra esta janela de novo)")));
         t->setEnabled (false);
         addAndMakeVisible (t);
     }
 
-    for (int i = 0; i < (int) midiCommands().size(); ++i)
+    for (int i = 0, button = 0; i < (int) midiCommands().size(); ++i)
     {
-        const auto* b = map.bindingFor (midiCommands()[(size_t) i].target);
-        cmdButtons[i]->setButtonText (b != nullptr ? b->sourceText() : juce::String ("Aprender"));
+        const juce::String target (midiCommands()[(size_t) i].target);
+        if (insideDaw && (target == "cmd:play" || target == "cmd:record"))
+            continue;
+        const auto* b = map.bindingFor (target.toStdString());
+        cmdButtons[button++]->setButtonText (b != nullptr ? b->sourceText() : juce::String ("Aprender"));
     }
 
     ownedRowParts.clear();

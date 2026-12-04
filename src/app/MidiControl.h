@@ -29,6 +29,7 @@ public:
     static MidiLearnMouse* get(); // the app's instance (pedal pop-ups attach to it)
 
     void mouseDown (const juce::MouseEvent&) override;
+    void mouseEnter (const juce::MouseEvent&) override;
 
     std::function<void (const juce::String& target, midi::Kind, const juce::String& label)> onLearn;
     std::function<void (const juce::String& target)> onForget;
@@ -49,7 +50,8 @@ const std::vector<MidiCommand>& midiCommands();
 class MidiPanel final : public juce::Component
 {
 public:
-    MidiPanel (midi::MidiMap& map, juce::StringArray presetNames);
+    // insideDaw: the plugin version (MIDI comes from the DAW track, no recording commands)
+    MidiPanel (midi::MidiMap& map, juce::StringArray presetNames, bool insideDaw = false);
     void paint (juce::Graphics&) override;
     void resized() override;
     void rebuild(); // after a learn / change
@@ -63,6 +65,7 @@ public:
 private:
     midi::MidiMap& map;
     juce::StringArray presets;
+    bool insideDaw = false;
     juce::Label title, inputsTitle, mapTitle, cmdTitle, hint, pcInfo;
     juce::OwnedArray<juce::ToggleButton> inputToggles;
     juce::ComboBox channel;

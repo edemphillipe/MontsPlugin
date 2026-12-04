@@ -1,6 +1,7 @@
 # Guitar Studio Pro
 
 Estúdio de guitarra **standalone** (não precisa de DAW) para **macOS** e **Windows**, com uma única base de código em C++.
+A pedaleira também vem como **plugin VST3** (Windows e Mac) e **AU** (Mac) para usar dentro da DAW.
 
 ## Status (Fase 1: núcleo tocável)
 
@@ -54,6 +55,7 @@ Estúdio de guitarra **standalone** (não precisa de DAW) para **macOS** e **Win
 | **Tom da música de referência** (transpose): de −12 a +12 semitons, sem mudar o andamento. A versão no tom novo é preparada uma vez (alguns segundos) e fica salva no projeto | Pronto | Testes: com +2, −1, +7, −12 e +12 semitons o tom sai com erro abaixo de 5 cents, as notas ficam no mesmo lugar (menos de 1 ms), volume e estéreo iguais; MP3 também; cancelar não deixa arquivo pela metade; reabrir o projeto mantém o tom. Conferido no app |
 | **Arrastar e soltar** uma música (WAV, MP3, FLAC, AIFF, OGG; M4A no Mac e no Windows) em qualquer lugar da aba Gravação para usá-la como referência | Pronto | MP3 agora é aceito em todos os sistemas (teste). Soltar o arquivo precisa do seu teste no Mac e no Windows |
 | **Masterização automática ao exportar** (caixa **Masterizar**, ligada por padrão): EQ de limpeza (corte abaixo de 30 Hz, menos embolado em 250 Hz, mais brilho em 10 kHz), compressão suave que se ajusta à música e limitador. Entrega no volume das plataformas: **−14 LUFS** com pico abaixo de **−1 dBTP**. Não é "IA": são regras fixas de masterização, medidas como o padrão EBU R128 | Pronto | Testes: medidor confere com os sinais oficiais da EBU (erro abaixo de 0,1 LU em 44,1, 48 e 96 kHz); mixagens a −28, −18 e −9 LUFS saem a −14,0 LUFS com pico −1,3 dBTP, e a introdução baixa continua mais baixa; mixagem só de batidas não é esmagada (para no limite e avisa); silêncio fica como está. Conferido no app e medido com o ffmpeg: −14,1 LUFS, pico −1,3 dBTP |
+| **Plugin VST3 / AU** com a pedaleira (sem a aba de gravação): todos os controles como parâmetros de automação (97), estado salvo no projeto da DAW, BPM da DAW para delays e modulações, as mesmas pedaleiras do app, MIDI Learn e Program Change pela trilha, afinador, biblioteca de capturas, janela redimensionável. Vem nos mesmos instaladores (Setup.exe e .dmg) | Pronto, sem assinatura | Testes automáticos: parâmetros, áudio mono/estéreo e blocos maiores que o anunciado, automação nos dois sentidos, salvar/restaurar o projeto (inclusive com a DAW parada), BPM da DAW, MIDI pela trilha, pedaleiras do app. O VST3 foi carregado num host de teste (áudio, estado e tela conferidos). O AU passa pelo `auval` da Apple no CI. Precisa do seu teste na sua DAW |
 
 ## Baixar e instalar
 
@@ -80,6 +82,7 @@ src/core/      motor compartilhado Mac/Windows (sem código específico de plata
   dsp/         gate, EQ, conversor de taxa
   engine/      cadeia de sinal e troca de capturas em tempo real
 src/app/       aplicativo (interface JUCE)
+src/plugin/    plugin VST3 / AU (reaproveita o motor e a pedaleira do app)
 tests/         testes automáticos (rodam no Mac e no Windows a cada build)
 tools/         verificações independentes
 docs/          instalação, arquitetura e licenças
