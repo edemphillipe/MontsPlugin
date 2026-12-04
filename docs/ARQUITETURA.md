@@ -47,3 +47,24 @@ Trocar de amp, de gabinete ou de captura para amp faz um fade de 10 ms para não
   o áudio é convertido para a taxa da captura e de volta (sinc com janela Kaiser, 32 taps),
   com latência extra de cerca de 40 amostras.
 - NAM e RTNeural ficam em bibliotecas separadas para que suas cópias de Eigen/nlohmann não se misturem.
+
+## Plugin VST3 / AU (`src/plugin/`)
+
+O plugin usa o mesmo motor (`SignalChain`, `Pedalboard`, amp, gabinete, capturas) e os mesmos
+componentes de tela do app (`PedalboardView`, `CaptureBrowser`, `MidiControl`, `TunerDisplay`).
+O app não muda; ele só ganhou a opção de esconder os comandos de gravação na janela MIDI.
+
+- **Parâmetros (`PluginParameters`):** cada controle vira um parâmetro da DAW com id fixo
+  (`inputGain`, `ampGain`, `cabType`, `delay_time`, `reverb_on`...). O motor guarda os valores em
+  atômicos e os componentes do app escrevem neles direto; uma ponte mantém os dois lados iguais:
+  no começo de cada bloco de áudio, o que a DAW mudou vai para o motor; 30 vezes por segundo, na
+  thread da interface, o que mudou no motor (pop-up do pedal, pedaleira, MIDI) vai para a DAW.
+  Uma mudança não volta para quem a fez.
+- **Estado do projeto:** JSON com a pedaleira no mesmo formato das pedaleiras do app, mais ganho de
+  entrada, BPM da DAW, nome da pedaleira e mapeamentos MIDI. Ao restaurar, os parâmetros recebem os
+  valores do motor na hora, mesmo com a DAW parada.
+- **Canais:** entrada mono ou estéreo (estéreo é somado), saída mono ou estéreo.
+- **MIDI:** as mensagens da trilha passam por uma fila sem trava para a thread da interface, onde o
+  `MidiMap` do app trata Learn, footswitches e Program Change.
+- **Configurações compartilhadas** (pasta de capturas, favoritos, mapeamentos MIDI padrão, tamanho
+  da janela): arquivo próprio ao lado do do app; na primeira vez, copiados do app.

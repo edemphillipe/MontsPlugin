@@ -40,8 +40,22 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Test (NAM, AIDA-X, resampler, signal chain)
+      - name: Test (NAM, AIDA-X, resampler, signal chain, plugin)
         run: ctest --test-dir build -C Release --output-on-failure
+
+      # Apple's own Audio Unit validation (what Logic runs before it lists a plugin)
+      - name: Validate AU (auval)
+        if: runner.os == 'macOS'
+        run: |
+          AU=$(find build/src/plugin -name "Guitar Studio Pro.component" -maxdepth 5 | head -1)
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          rm -rf ~/Library/Audio/Plug-Ins/Components/"Guitar Studio Pro.component"
+          cp -R "$AU" ~/Library/Audio/Plug-Ins/Components/
+          codesign --force --deep --sign - ~/Library/Audio/Plug-Ins/Components/"Guitar Studio Pro.component"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 2
+          auval -a | grep -i "Mnts" || true
+          auval -strict -v aumf Gspr Mnts
 
       - name: Version
         id: version
@@ -61,7 +75,9 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           APP=$(find build/src/app -name "Guitar Studio Pro.app" -maxdepth 4 | head -1)
-          packaging/macos/package.sh "$APP" "${{ steps.version.outputs.value }}" dist
+          VST3=$(find build/src/plugin -name "Guitar Studio Pro.vst3" -maxdepth 5 | head -1)
+          AU=$(find build/src/plugin -name "Guitar Studio Pro.component" -maxdepth 5 | head -1)
+          packaging/macos/package.sh "$APP" "${{ steps.version.outputs.value }}" dist "$VST3" "$AU"
 
       # Setup.exe with Inno Setup, plus the portable .zip. Signed when WINDOWS_CERT_PFX exists.
       - name: Installer Windows (Setup.exe)
@@ -75,13 +91,20 @@ jobs:
           $exe = Get-ChildItem -Recurse build/src/app -Filter "Guitar Studio Pro.exe" | Select-Object -First 1
           New-Item -ItemType Directory -Force dist/GuitarStudioPro | Out-Null
           Copy-Item $exe.FullName dist/GuitarStudioPro/
+          # the VST3 plugin is a folder (bundle) named "Guitar Studio Pro.vst3"
+          $vst3 = Get-ChildItem -Recurse -Directory build/src/plugin -Filter "Guitar Studio Pro.vst3" | Where-Object { $_.Parent.Name -eq "VST3" } | Select-Object -First 1
+          if (-not $vst3) { throw "VST3 plugin not found" }
+          New-Item -ItemType Directory -Force "dist/GuitarStudioPro/Plugin VST3" | Out-Null
+          Copy-Item -Recurse $vst3.FullName "dist/GuitarStudioPro/Plugin VST3/"
+          $vst3Dir = (Resolve-Path "dist/GuitarStudioPro/Plugin VST3/Guitar Studio Pro.vst3").Path
+          Get-ChildItem -Recurse $vst3Dir | Select-Object -ExpandProperty FullName
 
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" }
           }
-          $isccArgs = @("/DAppVersion=$version", "/DSourceExe=$((Resolve-Path dist/GuitarStudioPro).Path)\Guitar Studio Pro.exe", "/DOutputDir=$((Resolve-Path dist).Path)")
+          $isccArgs = @("/DAppVersion=$version", "/DSourceExe=$((Resolve-Path dist/GuitarStudioPro).Path)\Guitar Studio Pro.exe", "/DSourceVst3=$vst3Dir", "/DOutputDir=$((Resolve-Path dist).Path)")
 
           if ($env:WINDOWS_CERT_PFX) {
             Write-Host "Signing with the Windows certificate"
@@ -91,6 +114,8 @@ jobs:
             $sign = @("sign", "/f", $pfx, "/p", $env:WINDOWS_CERT_PASSWORD, "/fd", "sha256", "/tr", "http://timestamp.digicert.com", "/td", "sha256")
             & $signtool @sign "dist/GuitarStudioPro/Guitar Studio Pro.exe"
             if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+            & $signtool @sign "$vst3Dir/Contents/x86_64-win/Guitar Studio Pro.vst3"
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed (VST3)" }
             $isccArgs += "/DSign"
             $isccArgs += "/Ssigntool=`$q$signtool`$q sign /f `$q$pfx`$q /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 `$f"
           } else {

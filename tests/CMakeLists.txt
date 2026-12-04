@@ -33,3 +33,18 @@ target_link_libraries(gsp_tests PRIVATE
     juce::juce_recommended_warning_flags)
 
 add_test(NAME core COMMAND gsp_tests)
+
+# The plugin's processor (parameters, DAW state, host tempo, MIDI), without the editor.
+if(TARGET gsp_plugin_core)
+    juce_add_console_app(gsp_plugin_tests PRODUCT_NAME "gsp_plugin_tests")
+    target_sources(gsp_plugin_tests PRIVATE PluginTests.cpp)
+    target_include_directories(gsp_plugin_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(gsp_plugin_tests PRIVATE
+        GSP_NAM_EXAMPLES="${GSP_NAM_EXAMPLE_MODELS}"
+        JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+    target_link_libraries(gsp_plugin_tests PRIVATE
+        gsp_plugin_core
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags)
+    add_test(NAME plugin COMMAND gsp_plugin_tests)
+endif()
