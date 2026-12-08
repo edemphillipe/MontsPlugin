@@ -138,3 +138,33 @@ jobs:
             dist/*.exe
             dist/*.zip
           if-no-files-found: error
+
+  # Manual run only (Actions > Build > Run workflow): publishes the installers of this
+  # build as a GitHub Release "v<version>", so they can be downloaded from one stable page.
+  release:
+    name: Release
+    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        run: echo "value=$(sed -nE 's/^project\(GuitarStudioPro VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.version.outputs.value }}"
+          ls -la release-files
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" release-files/* \
+            --target "${{ github.sha }}" \
+            --title "Guitar Studio Pro $TAG (programa + plugin VST3/AU)" \
+            --notes-file docs/RELEASE_NOTES.md
